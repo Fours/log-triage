@@ -2,7 +2,7 @@
 
 An LLM agent that investigates production logs and returns a **ranked root-cause triage** — each hypothesis backed by the specific log lines it cites, with a calibrated confidence and a recommended next action. It is built to be **measured**: the point of the project is the eval harness, not the demo.
 
-> Status: **Phase 7 complete**, and Phase 8 is under way: the agent now runs on [Steadfast](#on-steadfast-phase-8), with every live run recorded for free replay and rehearsal. Showcase page: [log-triage.kylewillett.com](https://log-triage.kylewillett.com) (source in [`site/`](site/)), with recorded investigations you can replay step by step. Model comparison on a held-out test set of 48 incidents: **Haiku 5.5 gets every root cause right at $0.003 per incident**, the same accuracy and evidence quality as Opus 5.5 for 1/15 of the cost. Prompt work (Phase 4) raised evidence precision from 63% to ~90%. The keyword baseline gets 54%. Phase 7 built a much harder incident set: **every model still scored 92–100% top-1**, and three identical runs of one model spread 8 points, so no model wins on diagnosis. See the [results](results/README.md), the [iteration log](results/ITERATIONS.md), the [model comparison](#model-comparison-phase-5) and [harder incidents](#harder-incidents-phase-7).
+> Status: **Phase 8 complete**: the agent runs on [Steadfast](#on-steadfast-phase-8), and scores as it did on its own loop, within the run-to-run noise measured in Phase 7. Its 48 v2 test incidents are recorded, and every change is replayed and rehearsed against them for free. Showcase page: [log-triage.kylewillett.com](https://log-triage.kylewillett.com) (source in [`site/`](site/)), with recorded investigations you can replay step by step. Model comparison on a held-out test set of 48 incidents: **Haiku 5.5 gets every root cause right at $0.003 per incident**, the same accuracy and evidence quality as Opus 5.5 for 1/15 of the cost. Prompt work (Phase 4) raised evidence precision from 63% to ~90%. The keyword baseline gets 54%. Phase 7 built a much harder incident set: **every model still scored 92–100% top-1**, and three identical runs of one model spread 8 points, so no model wins on diagnosis. See the [results](results/README.md), the [iteration log](results/ITERATIONS.md), the [model comparison](#model-comparison-phase-5) and [harder incidents](#harder-incidents-phase-7).
 
 ## Why this exists
 
@@ -223,6 +223,30 @@ The loop's own behaviour changed in four ways:
 
 No budget bound in 384 investigations on v2, and none of the reference runs needed a nudge. Smaller changes: a repeated identical call runs again rather than being flagged, and bad input is reported in Steadfast's words. Runs on Steadfast record `tools: 3` and `runtime: "steadfast"` in their config.
 
+### The port, measured
+
+Haiku 5.5 at low effort ran the v2 test set once on Steadfast, with prompt v3, on 2026-12-01. The run cost $0.22: [report](results/runs/2026-12-01_claude-haiku-5-5_v3_low_v2-test/report.md), recordings in [`recordings/`](results/runs/2026-12-01_claude-haiku-5-5_v3_low_v2-test/recordings/). It's compared with Phase 7's three identical runs of log-triage's own loop:
+
+| | top-1 | evidence precision | evidence recall | cost / incident | p50 latency | tool calls | turns |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| own loop, 3 runs (range) | 92–100% | 82–86% | 83–88% | $0.0038–0.0041 | 12.8–13.8s | 8.1–8.5 | 6.3–6.9 |
+| own loop, mean | 96.5% | 83.7% | 85.3% | $0.0039 | 13.4s | 8.3 | 6.6 |
+| **on Steadfast** | **95.8%** | **87.0%** | **83.2%** | **$0.0047** | **15.5s** | 8.4 | 7.9 |
+
+- **Diagnosis and evidence didn't move beyond the noise.** The test agreed before the run: each metric must differ from the three runs' mean by no more than the largest gap between two of them. It passes on all three:
+
+  | metric | difference | allowed |
+  |---|---:|---:|
+  | top-1 | −0.7 pts | 8.3 pts |
+  | evidence precision | +3.3 pts | 3.4 pts |
+  | evidence recall | −2.1 pts | 5.5 pts |
+
+  Precision is near its limit, and the paired bootstrap against the third run calls its gain real: +4.6 pts, 95% [+0.4, +9.0]. That bootstrap also called two identical runs different in Phase 7, so this reads as noise, not as the port citing better.
+- **Cost rose 18%, and the closing turn accounts for most of it.** The paired cost difference is +$0.0006 to +$0.0009 per incident, an interval that excludes 0 against each run. Every incident took exactly one turn after its triage was accepted. Those 48 turns cost $0.028 of the run's $0.224 (12%), since each one re-reads the whole, cached transcript. A tool that can finish a run would remove the closing turn ([Steadfast's open question 10](https://github.com/Fours/steadfast/blob/main/docs/milestone-4.md#open-questions)).
+- **Latency rose 1.7–3.3s** per incident on average, paired against each run. p50 was 15.5s, against 13.4s. The closing turn accounts for part of that.
+- **Nothing else changed.** All 48 submitted, as in every reference run, and no budget bound. The model made 8.4 tool calls per incident, against 8.1–8.5.
+- **The recordings replay and hold.** All 48 replay to a match with no model calls, in 3 s. Each scores as its live run did: the same top-1 and the same evidence precision, all 48. Rehearsed under 200 seeds each, all 9,600 runs held, in 46 s. The report's three misses are Haiku's own wrong answers, as in the live run: two top-1, one of them lenient too.
+
 Two gaps in Steadfast would have changed what the agent sees and what a run costs, so they were fixed in Steadfast 0.3.0 before anything was recorded:
 
 - **Text output.** Tool output used to go to the model as one JSON-escaped string. It now goes as plain text.
@@ -316,4 +340,4 @@ Default model is `claude-opus-5-5`, with prompt `v3`. `TRIAGE_PROMPT=v1` picks a
 - [x] **Phase 5** — model matrix (Haiku / Sonnet / Opus × effort): accuracy vs. cost, with bootstrap intervals and paired comparisons.
 - [x] **Phase 6** — showcase page (metrics, model comparison, recorded investigation replays, the iteration story), with an S3 + CloudFront deploy.
 - [x] **Phase 7** — harder incident set (generator v2: quiet causes, paraphrased evidence, long haystacks, loud and timed decoys, lookalike events, concurrent incidents) and the model comparison re-run on it, with repeated runs for run-to-run variance. The models still weren't separated on diagnosis. See [harder incidents](#harder-incidents-phase-7) and [docs/milestone-7.md](docs/milestone-7.md).
-- [ ] **Phase 8** — on [Steadfast](https://github.com/Fours/steadfast): durable runs, recordings of the v2 test set on Haiku 5.5, and replay and rehearsal of every change for free. See [On Steadfast](#on-steadfast-phase-8).
+- [x] **Phase 8** — on [Steadfast](https://github.com/Fours/steadfast): durable runs, recordings of the v2 test set on Haiku 5.5, and replay and rehearsal of every change for free. See [On Steadfast](#on-steadfast-phase-8).

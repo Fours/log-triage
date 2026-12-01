@@ -1,0 +1,269 @@
+{
+  "score": {
+    "incidentId": "ht-040",
+    "difficulty": "hard",
+    "scenario": "dependency_timeout/db-lock-wait",
+    "truth": "dependency_timeout",
+    "acceptable": [],
+    "outcome": "submitted",
+    "predicted": "dependency_timeout",
+    "confidence": 0.75,
+    "top1": true,
+    "top1Lenient": true,
+    "top3": true,
+    "rank": 1,
+    "evidence": {
+      "cited": 7,
+      "correct": 7,
+      "precision": 1,
+      "recall": 0.7,
+      "f1": 0.8235294117647058
+    },
+    "herringsCited": 3,
+    "secondaryCited": 3,
+    "costUsd": 0.005913559999999999,
+    "durationMs": 20017,
+    "iterations": 9,
+    "toolCalls": 15,
+    "tokens": {
+      "input": 20,
+      "output": 4151,
+      "cacheRead": 102681,
+      "cacheWrite": 22474
+    }
+  },
+  "result": {
+    "incidentId": "ht-040",
+    "model": "claude-haiku-5-5",
+    "prompt": "v3",
+    "runId": "ht-040",
+    "outcome": "submitted",
+    "verdict": {
+      "hypotheses": [
+        {
+          "rootCause": "dependency_timeout",
+          "confidence": 0.75,
+          "evidenceLines": [
+            3059,
+            3382,
+            3470,
+            3594,
+            3488,
+            3550,
+            3732
+          ],
+          "reasoning": "events-db reports at 07:41:44 that enrichment-svc-reconciler has held a row lock on events for 102 seconds (transaction 82971 open since ~07:40:02) with an uncommitted undo entry. Starting at 07:43:13 UPDATE statements on events hit 'Lock wait timeout exceeded' (#3382, #3470, #3594). enrichment-svc's event updates then cancel on statement_timeout (#3488, #3550, #3732), ingest-api gives up after 15s waiting on enrichment-svc (#3497, #3567, #3740), and the 504s at ingest-gateway follow (#3799, #3912). Ingest-api pool exhaustion (#4071) is a downstream symptom. The lock-holder transaction is the origin; the stuck lock causes hangs rather than fast failures, which fits dependency_timeout. The index migration (#2062, #2231) completed in 9s with LOCK=NONE before the lock appeared, so it is not the cause. Alternative: the reconciler transaction left open by a bug could be classed as resource_exhaustion or bad_deploy, but the log does not show a release."
+        },
+        {
+          "rootCause": "external_outage",
+          "confidence": 0.2,
+          "evidenceLines": [
+            3826,
+            3949,
+            4052
+          ],
+          "reasoning": "Separate fault starting at 07:46:14: auth-svc gets 401 invalid_api_key from the identity provider idp.example, which breaks account-svc token issuance and edge-proxy /login 502s (#3820, #3971, #3995). This is a login-path problem that appears after the event latency spike began, so it is not the cause of the POST /v1/events latency. A credential problem (config_error) is also plausible for this line."
+        },
+        {
+          "rootCause": "data_integrity",
+          "confidence": 0.1,
+          "evidenceLines": [
+            3384,
+            3413,
+            3547
+          ],
+          "reasoning": "billing-reconciler reports invoice_archive rows failing checksum constraints in archive partitions 2019-Q1 to 2019-Q3 from 07:43:13 on. These are real corruption issues but are not on the request path for POST /v1/events, so they are unlikely to explain the latency alert."
+        }
+      ],
+      "recommendedAction": "Identify and terminate or commit the long-running enrichment-svc-reconciler transaction (trx 82971) holding row locks on events, and fix the reconciler so it does not hold transactions open. Then confirm events-db lock waits clear and the enrichment timeouts stop. Separately, investigate the idp.example 401 invalid_api_key credential failure for auth-svc (likely a rotated or expired API key) and the billing invoice_archive checksum violations in 2019 partitions."
+    },
+    "trace": [
+      {
+        "tool": "search_logs",
+        "input": {
+          "level": "WARN",
+          "since": "07:29:00",
+          "until": "07:31:00",
+          "limit": 60
+        },
+        "output": "no matching log lines"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "events-db",
+          "limit": 50
+        },
+        "output": "142 match(es), showing first 50:\n#59 2026-10-07T07:29:15Z INFO events-db InnoDB: page cleaner flushed 268 pages, buffer pool hit rate 99.8%\n#108 2026-10-07T07:29:26Z INFO events-db InnoDB: page cleaner flushed 723 pages, buffer pool hit rate 99.7%\n#162 2026-10-07T07:29:41Z INFO events-db InnoDB: page cleaner flushed 247 pages, buffer pool hit rate 98.6%\n#209 2026-10-07T07:29:52Z INFO events-db InnoDB: page cleaner flushed 814 pages, buffer pool hit rate 99.3%\n#252 2026-10-07T07:30:04Z INFO events-db InnoDB: page cleaner flushed 350 pages, buffer pool hit rate 99.4%\n#311 2026-10-07T07:30:17Z INFO events-db InnoDB: page cleaner flushed 609 pages, buffer pool hit rate 99.8%\n#348 2026-10-07T07:30:27Z INFO events-db InnoDB: page cleaner flushed 815 pages, buffer pool hit rate 98.5%\n#378 2026-10-07T07:30:36Z INFO events-db InnoDB: page cleaner flushed 523 pages, buffer pool hit rate 99.4%\n#421 2026-10-07T07:30:48Z INFO events-db InnoDB: page cleaner flushed 187 pages, buffer pool hit rate 98.5%\n#467 2026-10-07T07:30:59Z INFO events-db InnoDB: page cleaner flushed 860 pages, buffer pool hit rate 99.2%\n#506 2026-10-07T07:31:08Z INFO events-db InnoDB: page cleaner flushed 353 pages, buffer pool hit rate 98.9%\n#566 2026-10-07T07:31:23Z INFO events-db InnoDB: page cleaner flushed 168 pages, buffer pool hit rate 98.5%\n#624 2026-10-07T07:31:37Z INFO events-db InnoDB: page cleaner flushed 155 pages, buffer pool hit rate 99.1%\n#670 2026-10-07T07:31:48Z INFO events-db InnoDB: page cleaner flushed 100 pages, buffer pool hit rate 99.9%\n#726 2026-10-07T07:32:02Z INFO events-db InnoDB: page cleaner flushed 192 pages, buffer pool hit rate 99.5%\n#774 2026-10-07T07:32:14Z INFO events-db InnoDB: page cleaner flushed 337 pages, buffer pool hit rate 98.9%\n#829 2026-10-07T07:32:27Z INFO events-db InnoDB: page cleaner flushed 445 pages, buffer pool hit rate 99%\n#875 2026-10-07T07:32:39Z INFO events-db InnoDB: page cleaner flushed 373 pages, buffer pool hit rate 98.5%\n#925 2026-10-07T07:32:52Z INFO events-db InnoDB: page cleaner flushed 676 pages, buffer pool hit rate 99%\n#960 2026-10-07T07:33:01Z INFO events-db InnoDB: page cleaner flushed 558 pages, buffer pool hit rate 99.7%\n#998 2026-10-07T07:33:12Z INFO events-db InnoDB: page cleaner flushed 673 pages, buffer pool hit rate 98.7%\n#1042 2026-10-07T07:33:23Z INFO events-db InnoDB: page cleaner flushed 539 pages, buffer pool hit rate 99.1%\n#1100 2026-10-07T07:33:37Z INFO events-db InnoDB: page cleaner flushed 274 pages, buffer pool hit rate 98.9%\n#1142 2026-10-07T07:33:48Z INFO events-db InnoDB: page cleaner flushed 536 pages, buffer pool hit rate 99%\n#1202 2026-10-07T07:34:03Z INFO events-db InnoDB: page cleaner flushed 896 pages, buffer pool hit rate 99.3%\n#1243 2026-10-07T07:34:14Z INFO events-db InnoDB: page cleaner flushed 436 pages, buffer pool hit rate 99.5%\n#1288 2026-10-07T07:34:25Z INFO events-db InnoDB: page cleaner flushed 439 pages, buffer pool hit rate 99%\n#1339 2026-10-07T07:34:39Z INFO events-db InnoDB: page cleaner flushed 453 pages, buffer pool hit rate 99.9%\n#1390 2026-10-07T07:34:53Z INFO events-db InnoDB: page cleaner flushed 399 pages, buffer pool hit rate 98.6%\n#1441 2026-10-07T07:35:05Z INFO events-db InnoDB: page cleaner flushed 292 pages, buffer pool hit rate 98.6%\n#1485 2026-10-07T07:35:16Z INFO events-db InnoDB: page cleaner flushed 833 pages, buffer pool hit rate 99.2%\n#1546 2026-10-07T07:35:31Z INFO events-db InnoDB: page cleaner flushed 679 pages, buffer pool hit rate 99.7%\n#1587 2026-10-07T07:35:42Z INFO events-db InnoDB: page cleaner flushed 874 pages, buffer pool hit rate 99.6%\n#1649 2026-10-07T07:35:56Z INFO events-db InnoDB: page cleaner flushed 818 pages, buffer pool hit rate 98.7%\n#1687 2026-10-07T07:36:07Z INFO events-db InnoDB: page cleaner flushed 704 pages, buffer pool hit rate 98.8%\n#1744 2026-10-07T07:36:20Z INFO events-db InnoDB: page cleaner flushed 869 pages, buffer pool hit rate 99.9%\n#1789 2026-10-07T07:36:33Z INFO events-db InnoDB: page cleaner flushed 282 pages, buffer pool hit rate 99.2%\n#1839 2026-10-07T07:36:46Z INFO events-db InnoDB: page cleaner flushed 406 pages, buffer pool hit rate 98.8%\n#1904 2026-10-07T07:37:00Z INFO events-db InnoDB: page cleaner flushed 133 pages, buffer pool hit rate 98.6%\n#1950 2026-10-07T07:37:12Z INFO events-db InnoDB: page cleaner flushed 816 pages, buffer pool hit rate 98.5%\n#2010 2026-10-07T07:37:27Z INFO events-db InnoDB: page cleaner flushed 284 pages, buffer pool hit rate 99.4%\n#2051 2026-10-07T07:37:37Z INFO events-db InnoDB: page cleaner flushed 293 pages, buffer pool hit rate 98.7%\n#2062 2026-10-07T07:37:41Z INFO events-db schema migration 2026_11_07_add_index_events_created_at started: ALTER TABLE events ADD INDEX idx_events_created_at (created_at), ALGORITHM=INPLACE, LOCK=NONE\n#2104 2026-10-07T07:37:51Z INFO events-db InnoDB: page cleaner flushed 574 pages, buffer pool hit rate 98.9%\n#2142 2026-10-07T07:37:59Z INFO events-db InnoDB: page cleaner flushed 235 pages, buffer pool hit rate 99.2%\n#2177 2026-10-07T07:38:08Z INFO events-db InnoDB: page cleaner flushed 169 pages, buffer pool hit rate 98.7%\n#2220 2026-10-07T07:38:17Z INFO events-db InnoDB: page cleaner flushed 560 pages, buffer pool hit rate 99.7%\n#2231 2026-10-07T07:38:20Z INFO events-db schema migration 2026_11_07_add_index_events_created_at applied in 9s; 0 pending\n#2273 2026-10-07T07:38:29Z INFO events-db InnoDB: page cleaner flushed 838 pages, buffer pool hit rate 99.8%\n#2318 2026-10-07T07:38:40Z INFO events-db InnoDB: page cleaner flushed 432 pages, buffer pool hit rate 99.5%"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "level": "ERROR",
+          "limit": 40
+        },
+        "output": "75 match(es), showing first 40:\n#1329 2026-10-07T07:34:36Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 404 samples\n#1611 2026-10-07T07:35:49Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1900 samples\n#1885 2026-10-07T07:36:56Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1203 samples\n#2183 2026-10-07T07:38:09Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2276 samples\n#2575 2026-10-07T07:39:44Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1766 samples\n#2857 2026-10-07T07:40:53Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 583 samples\n#3055 2026-10-07T07:41:43Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2242 samples\n#3373 2026-10-07T07:43:08Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2081 samples\n#3382 2026-10-07T07:43:13Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3384 2026-10-07T07:43:13Z ERROR billing-reconciler invoice_archive row inv-378757 violates checksum constraint, skipping (archive partition 2019-Q1)\n#3413 2026-10-07T07:43:22Z ERROR billing-reconciler invoice_archive row inv-138879 violates checksum constraint, skipping (archive partition 2019-Q1)\n#3470 2026-10-07T07:43:43Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3488 2026-10-07T07:43:49Z ERROR enrichment-svc [t-3565] canceling UPDATE on events for e-7460 due to statement_timeout\n#3497 2026-10-07T07:43:54Z ERROR ingest-api [t-3565] gave up waiting on enrichment-svc for e-7460: no response in 15000 ms\n#3547 2026-10-07T07:44:14Z ERROR billing-reconciler invoice_archive row inv-342331 violates checksum constraint, skipping (archive partition 2019-Q3)\n#3550 2026-10-07T07:44:16Z ERROR enrichment-svc [t-3600] db write events/e-7483 aborted: QueryCanceled after 10.0s\n#3567 2026-10-07T07:44:21Z ERROR ingest-api [t-3600] EnrichClient.enrich timed out after 15000ms calling enrichment-svc POST /enrich (e-7483)\n#3580 2026-10-07T07:44:26Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2187 samples\n#3594 2026-10-07T07:44:32Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3658 2026-10-07T07:44:54Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2137 samples\n#3709 2026-10-07T07:45:13Z ERROR billing-reconciler invoice_archive row inv-174385 violates checksum constraint, skipping (archive partition 2019-Q3)\n#3732 2026-10-07T07:45:24Z ERROR enrichment-svc [t-3698] events update (e-7563) exceeded the 10000 ms limit and was cancelled\n#3740 2026-10-07T07:45:29Z ERROR ingest-api [t-3698] upstream request to enrichment-svc failed: ReadTimeout (read timeout=15s) [e-7563]\n#3799 2026-10-07T07:46:00Z ERROR ingest-gateway [t-3720] POST /v1/events 504 27998ms: upstream ingest-api timed out\n#3807 2026-10-07T07:46:02Z ERROR billing-reconciler invoice_archive row inv-584573 violates checksum constraint, skipping (archive partition 2019-Q2)\n#3814 2026-10-07T07:46:07Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1012 samples\n#3820 2026-10-07T07:46:08Z ERROR edge-proxy [t-3727] POST /login 502 28430ms: upstream account-svc returned 502 Bad Gateway\n#3826 2026-10-07T07:46:14Z ERROR auth-svc [t-3728] POST /oauth2/token -> 401 {\"error\":\"invalid_api_key\"}\n#3878 2026-10-07T07:46:34Z ERROR billing-reconciler invoice_archive row inv-874570 violates checksum constraint, skipping (archive partition 2019-Q3)\n#3912 2026-10-07T07:46:51Z ERROR ingest-gateway [t-3772] POST /v1/events 504 6190ms: upstream ingest-api timed out\n#3949 2026-10-07T07:47:09Z ERROR auth-svc [t-3791] identity provider auth failed: HTTP 401, credentials not accepted by idp.example\n#3956 2026-10-07T07:47:13Z ERROR billing-reconciler invoice_archive row inv-243963 violates checksum constraint, skipping (archive partition 2019-Q2)\n#3957 2026-10-07T07:47:13Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1596 samples\n#3971 2026-10-07T07:47:18Z ERROR account-svc [t-3796] AuthClient.issueToken failed: auth-svc returned 502 (upstream identity provider error)\n#3985 2026-10-07T07:47:25Z ERROR ingest-gateway [t-3804] POST /v1/events 504 24829ms: upstream ingest-api timed out\n#3995 2026-10-07T07:47:32Z ERROR edge-proxy [t-3806] POST /login 502 27051ms: upstream account-svc returned 502 Bad Gateway\n#4052 2026-10-07T07:48:01Z ERROR auth-svc [t-3826] identity provider rejected request: 401 Unauthorized (invalid API key) POST https://idp.example/oauth2/token\n#4054 2026-10-07T07:48:02Z ERROR billing-reconciler invoice_archive row inv-492333 violates checksum constraint, skipping (archive partition 2019-Q3)\n#4071 2026-10-07T07:48:18Z ERROR ingest-api pool checkout timeout: no connection to enrichment-svc available after 5000ms\n#4094 2026-10-07T07:48:28Z ERROR ingest-gateway [t-3834] POST /v1/events 504 22404ms: upstream ingest-api timed out"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "lock",
+          "limit": 30
+        },
+        "output": "5 match(es):\n#2062 2026-10-07T07:37:41Z INFO events-db schema migration 2026_11_07_add_index_events_created_at started: ALTER TABLE events ADD INDEX idx_events_created_at (created_at), ALGORITHM=INPLACE, LOCK=NONE\n#3059 2026-10-07T07:41:44Z INFO events-db TRANSACTION 82971, ACTIVE 102 sec, enrichment-svc-reconciler holding 1 row lock(s) on events, undo log entries 1\n#3382 2026-10-07T07:43:13Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3470 2026-10-07T07:43:43Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3594 2026-10-07T07:44:32Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "checksum",
+          "limit": 5
+        },
+        "output": "19 match(es), showing first 5:\n#3384 2026-10-07T07:43:13Z ERROR billing-reconciler invoice_archive row inv-378757 violates checksum constraint, skipping (archive partition 2019-Q1)\n#3413 2026-10-07T07:43:22Z ERROR billing-reconciler invoice_archive row inv-138879 violates checksum constraint, skipping (archive partition 2019-Q1)\n#3547 2026-10-07T07:44:14Z ERROR billing-reconciler invoice_archive row inv-342331 violates checksum constraint, skipping (archive partition 2019-Q3)\n#3709 2026-10-07T07:45:13Z ERROR billing-reconciler invoice_archive row inv-174385 violates checksum constraint, skipping (archive partition 2019-Q3)\n#3807 2026-10-07T07:46:02Z ERROR billing-reconciler invoice_archive row inv-584573 violates checksum constraint, skipping (archive partition 2019-Q2)"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "auth-svc",
+          "limit": 15
+        },
+        "output": "191 match(es), showing first 15:\n#31 2026-10-07T07:29:08Z INFO auth-svc [t-1222] POST /tokens u-5682 ok 84ms\n#89 2026-10-07T07:29:22Z INFO auth-svc [t-1264] POST /tokens u-5706 ok 35ms\n#106 2026-10-07T07:29:26Z INFO auth-svc [t-1276] POST /tokens u-5713 ok 88ms\n#127 2026-10-07T07:29:32Z INFO auth-svc [t-1289] POST /tokens u-5723 ok 31ms\n#129 2026-10-07T07:29:32Z DEBUG auth-svc GC pause 17ms (young), heap 30%\n#143 2026-10-07T07:29:36Z INFO auth-svc [t-1296] POST /tokens u-5726 ok 56ms\n#156 2026-10-07T07:29:40Z INFO auth-svc [t-1305] POST /tokens u-5732 ok 55ms\n#177 2026-10-07T07:29:45Z INFO auth-svc [t-1314] POST /tokens u-5742 ok 89ms\n#195 2026-10-07T07:29:49Z INFO auth-svc [t-1328] POST /tokens u-5753 ok 88ms\n#210 2026-10-07T07:29:52Z INFO auth-svc [t-1331] POST /tokens u-5760 ok 83ms\n#250 2026-10-07T07:30:03Z INFO auth-svc [t-1359] POST /tokens u-5784 ok 40ms\n#254 2026-10-07T07:30:04Z DEBUG auth-svc GC pause 10ms (young), heap 41%\n#262 2026-10-07T07:30:06Z INFO auth-svc [t-1364] POST /tokens u-5788 ok 37ms\n#277 2026-10-07T07:30:09Z INFO auth-svc [t-1372] POST /tokens u-5796 ok 73ms\n#299 2026-10-07T07:30:14Z INFO auth-svc [t-1389] POST /tokens u-5806 ok 77ms"
+      },
+      {
+        "tool": "get_context",
+        "input": {
+          "line": 3059,
+          "before": 12,
+          "after": 6
+        },
+        "output": "#3047 2026-10-07T07:41:41Z DEBUG enrichment-svc GC pause 25ms (young), heap 28%\n#3048 2026-10-07T07:41:41Z INFO edge-proxy [t-3293] POST /login 200 112ms\n#3049 2026-10-07T07:41:41Z INFO geo-cache stats: hits=10989 misses=468 evicted=0 connected_clients=60\n#3050 2026-10-07T07:41:42Z INFO events-db InnoDB: page cleaner flushed 330 pages, buffer pool hit rate 99.6%\n#3051 2026-10-07T07:41:42Z INFO ingest-api [t-3295] event e-7253 accepted, calling enrichment-svc POST /enrich\n#3052 2026-10-07T07:41:42Z INFO enrichment-svc [t-3295] POST /enrich e-7253 ok 58ms\n#3053 2026-10-07T07:41:42Z INFO ingest-gateway [t-3295] POST /v1/events 200 79ms\n#3054 2026-10-07T07:41:43Z INFO event-processor processed batch of 27 messages from events.raw (lag 243ms)\n#3055 2026-10-07T07:41:43Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 2242 samples\n#3056 2026-10-07T07:41:44Z INFO ingest-api [t-3297] event e-7255 accepted, calling enrichment-svc POST /enrich\n#3057 2026-10-07T07:41:44Z INFO enrichment-svc [t-3297] POST /enrich e-7255 ok 80ms\n#3058 2026-10-07T07:41:44Z INFO ingest-gateway [t-3297] POST /v1/events 200 79ms\n#3059 2026-10-07T07:41:44Z INFO events-db TRANSACTION 82971, ACTIVE 102 sec, enrichment-svc-reconciler holding 1 row lock(s) on events, undo log entries 1\n#3060 2026-10-07T07:41:44Z INFO ingest-api [t-3301] event e-7257 accepted, calling enrichment-svc POST /enrich\n#3061 2026-10-07T07:41:45Z INFO enrichment-svc [t-3301] POST /enrich e-7257 ok 24ms\n#3062 2026-10-07T07:41:45Z INFO ingest-gateway [t-3301] POST /v1/events 200 95ms\n#3063 2026-10-07T07:41:45Z INFO accounts-db checkpoint complete: wrote 877 buffers (4.9%)\n#3064 2026-10-07T07:41:45Z INFO session-cache stats: hits=13691 misses=767 evicted=0 connected_clients=32\n#3065 2026-10-07T07:41:46Z INFO billing-reconciler reconciled 735 current-period invoices, 0 discrepancies"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "reconciler",
+          "service": "enrichment-svc",
+          "limit": 15
+        },
+        "output": "no matching log lines"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "invalid_api_key OR api key OR rotat",
+          "limit": 10
+        },
+        "output": "no matching log lines"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "reconcil",
+          "limit": 40,
+          "until": "07:43:00"
+        },
+        "output": "88 match(es), showing first 40:\n#7 2026-10-07T07:29:01Z INFO billing-reconciler reconciled 459 current-period invoices, 0 discrepancies\n#29 2026-10-07T07:29:07Z INFO billing-reconciler reconciled 1199 current-period invoices, 0 discrepancies\n#60 2026-10-07T07:29:15Z INFO billing-reconciler reconciled 397 current-period invoices, 0 discrepancies\n#97 2026-10-07T07:29:24Z INFO billing-reconciler reconciled 816 current-period invoices, 0 discrepancies\n#131 2026-10-07T07:29:33Z INFO billing-reconciler reconciled 455 current-period invoices, 0 discrepancies\n#170 2026-10-07T07:29:43Z INFO billing-reconciler reconciled 640 current-period invoices, 0 discrepancies\n#207 2026-10-07T07:29:52Z INFO billing-reconciler reconciled 377 current-period invoices, 0 discrepancies\n#239 2026-10-07T07:30:00Z INFO billing-reconciler reconciled 349 current-period invoices, 0 discrepancies\n#275 2026-10-07T07:30:09Z INFO billing-reconciler reconciled 1131 current-period invoices, 0 discrepancies\n#327 2026-10-07T07:30:22Z INFO billing-reconciler reconciled 545 current-period invoices, 0 discrepancies\n#355 2026-10-07T07:30:30Z INFO billing-reconciler reconciled 1000 current-period invoices, 0 discrepancies\n#387 2026-10-07T07:30:38Z INFO billing-reconciler reconciled 506 current-period invoices, 0 discrepancies\n#412 2026-10-07T07:30:45Z INFO billing-reconciler reconciled 568 current-period invoices, 0 discrepancies\n#465 2026-10-07T07:30:58Z INFO billing-reconciler reconciled 509 current-period invoices, 0 discrepancies\n#524 2026-10-07T07:31:12Z INFO billing-reconciler reconciled 626 current-period invoices, 0 discrepancies\n#583 2026-10-07T07:31:26Z INFO billing-reconciler reconciled 1107 current-period invoices, 0 discrepancies\n#616 2026-10-07T07:31:34Z INFO billing-reconciler reconciled 1040 current-period invoices, 0 discrepancies\n#637 2026-10-07T07:31:40Z INFO billing-reconciler reconciled 509 current-period invoices, 0 discrepancies\n#668 2026-10-07T07:31:47Z INFO billing-reconciler reconciled 589 current-period invoices, 0 discrepancies\n#718 2026-10-07T07:32:00Z INFO billing-reconciler reconciled 947 current-period invoices, 0 discrepancies\n#741 2026-10-07T07:32:06Z INFO billing-reconciler reconciled 1157 current-period invoices, 0 discrepancies\n#775 2026-10-07T07:32:15Z INFO billing-reconciler reconciled 1107 current-period invoices, 0 discrepancies\n#834 2026-10-07T07:32:28Z INFO billing-reconciler reconciled 780 current-period invoices, 0 discrepancies\n#872 2026-10-07T07:32:39Z INFO billing-reconciler reconciled 1050 current-period invoices, 0 discrepancies\n#904 2026-10-07T07:32:47Z INFO billing-reconciler reconciled 776 current-period invoices, 0 discrepancies\n#930 2026-10-07T07:32:53Z INFO billing-reconciler reconciled 1059 current-period invoices, 0 discrepancies\n#966 2026-10-07T07:33:02Z INFO billing-reconciler reconciled 765 current-period invoices, 0 discrepancies\n#1006 2026-10-07T07:33:14Z INFO billing-reconciler reconciled 879 current-period invoices, 0 discrepancies\n#1046 2026-10-07T07:33:23Z INFO billing-reconciler reconciled 535 current-period invoices, 0 discrepancies\n#1070 2026-10-07T07:33:30Z INFO billing-reconciler reconciled 428 current-period invoices, 0 discrepancies\n#1106 2026-10-07T07:33:38Z INFO billing-reconciler reconciled 1194 current-period invoices, 0 discrepancies\n#1151 2026-10-07T07:33:50Z INFO billing-reconciler reconciled 579 current-period invoices, 0 discrepancies\n#1181 2026-10-07T07:33:58Z INFO billing-reconciler reconciled 886 current-period invoices, 0 discrepancies\n#1230 2026-10-07T07:34:11Z INFO billing-reconciler reconciled 1090 current-period invoices, 0 discrepancies\n#1289 2026-10-07T07:34:25Z INFO billing-reconciler reconciled 855 current-period invoices, 0 discrepancies\n#1340 2026-10-07T07:34:39Z INFO billing-reconciler reconciled 1090 current-period invoices, 0 discrepancies\n#1388 2026-10-07T07:34:52Z INFO billing-reconciler reconciled 1161 current-period invoices, 0 discrepancies\n#1424 2026-10-07T07:35:01Z INFO billing-reconciler reconciled 300 current-period invoices, 0 discrepancies\n#1454 2026-10-07T07:35:09Z INFO billing-reconciler reconciled 602 current-period invoices, 0 discrepancies\n#1481 2026-10-07T07:35:15Z INFO billing-reconciler reconciled 535 current-period invoices, 0 discrepancies"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "TRANSACTION",
+          "limit": 10
+        },
+        "output": "4 match(es):\n#3059 2026-10-07T07:41:44Z INFO events-db TRANSACTION 82971, ACTIVE 102 sec, enrichment-svc-reconciler holding 1 row lock(s) on events, undo log entries 1\n#3382 2026-10-07T07:43:13Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3470 2026-10-07T07:43:43Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)\n#3594 2026-10-07T07:44:32Z ERROR events-db Lock wait timeout exceeded; try restarting transaction (UPDATE events SET ...)"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "enrichment-svc",
+          "since": "07:37:30",
+          "until": "07:42:00",
+          "limit": 40
+        },
+        "output": "132 match(es), showing first 40:\n#2035 2026-10-07T07:37:34Z DEBUG enrichment-svc GC pause 14ms (young), heap 28%\n#2049 2026-10-07T07:37:37Z INFO enrichment-svc [t-2605] POST /enrich e-6744 ok 52ms\n#2060 2026-10-07T07:37:40Z INFO enrichment-svc [t-2612] POST /enrich e-6750 ok 73ms\n#2065 2026-10-07T07:37:41Z INFO enrichment-svc [t-2616] POST /enrich e-6751 ok 70ms\n#2069 2026-10-07T07:37:42Z INFO enrichment-svc [t-2618] POST /enrich e-6752 ok 35ms\n#2073 2026-10-07T07:37:43Z INFO enrichment-svc [t-2620] POST /enrich e-6754 ok 59ms\n#2081 2026-10-07T07:37:44Z INFO enrichment-svc [t-2628] POST /enrich e-6758 ok 68ms\n#2086 2026-10-07T07:37:46Z INFO enrichment-svc [t-2632] POST /enrich e-6759 ok 62ms\n#2094 2026-10-07T07:37:48Z INFO enrichment-svc [t-2641] POST /enrich e-6764 ok 87ms\n#2101 2026-10-07T07:37:50Z INFO enrichment-svc [t-2645] POST /enrich e-6767 ok 69ms\n#2109 2026-10-07T07:37:52Z DEBUG enrichment-svc GC pause 12ms (young), heap 42%\n#2119 2026-10-07T07:37:54Z INFO enrichment-svc [t-2657] POST /enrich e-6775 ok 68ms\n#2124 2026-10-07T07:37:55Z INFO enrichment-svc [t-2658] POST /enrich e-6777 ok 31ms\n#2134 2026-10-07T07:37:57Z INFO enrichment-svc [t-2664] POST /enrich e-6783 ok 47ms\n#2138 2026-10-07T07:37:58Z INFO enrichment-svc [t-2665] POST /enrich e-6784 ok 85ms\n#2162 2026-10-07T07:38:04Z INFO enrichment-svc [t-2680] POST /enrich e-6795 ok 73ms\n#2164 2026-10-07T07:38:04Z DEBUG enrichment-svc GC pause 11ms (young), heap 36%\n#2173 2026-10-07T07:38:07Z INFO enrichment-svc [t-2688] POST /enrich e-6803 ok 80ms\n#2178 2026-10-07T07:38:08Z INFO enrichment-svc [t-2692] POST /enrich e-6804 ok 44ms\n#2188 2026-10-07T07:38:10Z INFO enrichment-svc [t-2695] POST /enrich e-6809 ok 59ms\n#2193 2026-10-07T07:38:11Z INFO enrichment-svc [t-2699] POST /enrich e-6813 ok 89ms\n#2198 2026-10-07T07:38:13Z INFO enrichment-svc [t-2701] POST /enrich e-6814 ok 81ms\n#2208 2026-10-07T07:38:15Z INFO enrichment-svc [t-2709] POST /enrich e-6820 ok 44ms\n#2215 2026-10-07T07:38:16Z INFO enrichment-svc [t-2717] POST /enrich e-6823 ok 68ms\n#2218 2026-10-07T07:38:17Z DEBUG enrichment-svc GC pause 4ms (young), heap 34%\n#2223 2026-10-07T07:38:18Z INFO enrichment-svc [t-2719] POST /enrich e-6825 ok 86ms\n#2226 2026-10-07T07:38:19Z INFO enrichment-svc [t-2722] POST /enrich e-6826 ok 49ms\n#2235 2026-10-07T07:38:20Z INFO enrichment-svc [t-2724] POST /enrich e-6830 ok 72ms\n#2239 2026-10-07T07:38:21Z INFO enrichment-svc [t-2725] POST /enrich e-6832 ok 50ms\n#2244 2026-10-07T07:38:21Z INFO enrichment-svc [t-2726] POST /enrich e-6835 ok 63ms\n#2252 2026-10-07T07:38:24Z INFO enrichment-svc [t-2735] POST /enrich e-6840 ok 49ms\n#2255 2026-10-07T07:38:24Z INFO enrichment-svc [t-2736] POST /enrich e-6843 ok 82ms\n#2261 2026-10-07T07:38:26Z INFO enrichment-svc [t-2738] POST /enrich e-6844 ok 53ms\n#2266 2026-10-07T07:38:28Z INFO enrichment-svc [t-2742] POST /enrich e-6846 ok 66ms\n#2276 2026-10-07T07:38:29Z INFO enrichment-svc [t-2750] POST /enrich e-6851 ok 52ms\n#2280 2026-10-07T07:38:30Z INFO enrichment-svc [t-2754] POST /enrich e-6853 ok 55ms\n#2284 2026-10-07T07:38:31Z INFO enrichment-svc [t-2755] POST /enrich e-6855 ok 87ms\n#2288 2026-10-07T07:38:32Z DEBUG enrichment-svc GC pause 15ms (young), heap 28%\n#2290 2026-10-07T07:38:32Z INFO enrichment-svc [t-2762] POST /enrich e-6858 ok 28ms\n#2310 2026-10-07T07:38:38Z INFO enrichment-svc [t-2779] POST /enrich e-6869 ok 62ms"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "events-db",
+          "since": "07:38:30",
+          "until": "07:43:10",
+          "limit": 40
+        },
+        "output": "24 match(es):\n#2318 2026-10-07T07:38:40Z INFO events-db InnoDB: page cleaner flushed 432 pages, buffer pool hit rate 99.5%\n#2369 2026-10-07T07:38:53Z INFO events-db InnoDB: page cleaner flushed 355 pages, buffer pool hit rate 99.3%\n#2422 2026-10-07T07:39:05Z INFO events-db InnoDB: page cleaner flushed 356 pages, buffer pool hit rate 98.8%\n#2467 2026-10-07T07:39:18Z INFO events-db InnoDB: page cleaner flushed 573 pages, buffer pool hit rate 98.8%\n#2509 2026-10-07T07:39:28Z INFO events-db InnoDB: page cleaner flushed 558 pages, buffer pool hit rate 99.9%\n#2552 2026-10-07T07:39:38Z INFO events-db InnoDB: page cleaner flushed 874 pages, buffer pool hit rate 99.3%\n#2606 2026-10-07T07:39:51Z INFO events-db InnoDB: page cleaner flushed 788 pages, buffer pool hit rate 98.7%\n#2652 2026-10-07T07:40:04Z INFO events-db InnoDB: page cleaner flushed 899 pages, buffer pool hit rate 98.5%\n#2695 2026-10-07T07:40:13Z INFO events-db InnoDB: page cleaner flushed 459 pages, buffer pool hit rate 98.8%\n#2738 2026-10-07T07:40:24Z INFO events-db InnoDB: page cleaner flushed 172 pages, buffer pool hit rate 99.4%\n#2790 2026-10-07T07:40:38Z INFO events-db InnoDB: page cleaner flushed 628 pages, buffer pool hit rate 98.5%\n#2838 2026-10-07T07:40:49Z INFO events-db InnoDB: page cleaner flushed 898 pages, buffer pool hit rate 98.9%\n#2894 2026-10-07T07:41:02Z INFO events-db InnoDB: page cleaner flushed 164 pages, buffer pool hit rate 98.8%\n#2945 2026-10-07T07:41:16Z INFO events-db InnoDB: page cleaner flushed 173 pages, buffer pool hit rate 99.6%\n#2999 2026-10-07T07:41:30Z INFO events-db InnoDB: page cleaner flushed 792 pages, buffer pool hit rate 98.7%\n#3050 2026-10-07T07:41:42Z INFO events-db InnoDB: page cleaner flushed 330 pages, buffer pool hit rate 99.6%\n#3059 2026-10-07T07:41:44Z INFO events-db TRANSACTION 82971, ACTIVE 102 sec, enrichment-svc-reconciler holding 1 row lock(s) on events, undo log entries 1\n#3101 2026-10-07T07:41:56Z INFO events-db InnoDB: page cleaner flushed 895 pages, buffer pool hit rate 99.9%\n#3158 2026-10-07T07:42:09Z INFO events-db InnoDB: page cleaner flushed 341 pages, buffer pool hit rate 98.7%\n#3204 2026-10-07T07:42:20Z INFO events-db InnoDB: page cleaner flushed 157 pages, buffer pool hit rate 99.6%\n#3263 2026-10-07T07:42:33Z INFO events-db InnoDB: page cleaner flushed 768 pages, buffer pool hit rate 99.1%\n#3306 2026-10-07T07:42:43Z INFO events-db InnoDB: page cleaner flushed 742 pages, buffer pool hit rate 99.6%\n#3337 2026-10-07T07:42:54Z INFO events-db InnoDB: page cleaner flushed 451 pages, buffer pool hit rate 98.8%\n#3365 2026-10-07T07:43:06Z INFO events-db InnoDB: page cleaner flushed 146 pages, buffer pool hit rate 98.7%"
+      },
+      {
+        "tool": "correlate_trace",
+        "input": {
+          "traceId": "t-3698"
+        },
+        "output": "2 line(s) for t-3698:\n#3732 2026-10-07T07:45:24Z ERROR enrichment-svc [t-3698] events update (e-7563) exceeded the 10000 ms limit and was cancelled\n#3740 2026-10-07T07:45:29Z ERROR ingest-api [t-3698] upstream request to enrichment-svc failed: ReadTimeout (read timeout=15s) [e-7563]"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "auth-svc",
+          "since": "07:45:00",
+          "until": "07:47:15",
+          "limit": 20
+        },
+        "output": "13 match(es):\n#3707 2026-10-07T07:45:12Z INFO auth-svc [t-3688] POST /tokens u-7557 ok 58ms\n#3712 2026-10-07T07:45:14Z INFO auth-svc [t-3690] POST /tokens u-7558 ok 88ms\n#3717 2026-10-07T07:45:17Z DEBUG auth-svc GC pause 23ms (young), heap 35%\n#3720 2026-10-07T07:45:17Z INFO auth-svc [t-3693] POST /tokens u-7559 ok 47ms\n#3736 2026-10-07T07:45:26Z INFO auth-svc [t-3700] POST /tokens u-7564 ok 23ms\n#3756 2026-10-07T07:45:35Z DEBUG auth-svc GC pause 16ms (young), heap 36%\n#3823 2026-10-07T07:46:11Z DEBUG auth-svc GC pause 7ms (young), heap 44%\n#3826 2026-10-07T07:46:14Z ERROR auth-svc [t-3728] POST /oauth2/token -> 401 {\"error\":\"invalid_api_key\"}\n#3860 2026-10-07T07:46:30Z DEBUG auth-svc GC pause 19ms (young), heap 31%\n#3863 2026-10-07T07:46:30Z INFO auth-svc [t-3744] POST /tokens u-7596 ok 73ms\n#3923 2026-10-07T07:46:56Z DEBUG auth-svc GC pause 15ms (young), heap 45%\n#3949 2026-10-07T07:47:09Z ERROR auth-svc [t-3791] identity provider auth failed: HTTP 401, credentials not accepted by idp.example\n#3962 2026-10-07T07:47:15Z INFO auth-svc [t-3793] POST /tokens u-7623 ok 83ms"
+      },
+      {
+        "tool": "submit_triage",
+        "input": {
+          "hypotheses": [
+            {
+              "rootCause": "dependency_timeout",
+              "confidence": 0.75,
+              "evidenceLines": [
+                3059,
+                3382,
+                3470,
+                3594,
+                3488,
+                3550,
+                3732
+              ],
+              "reasoning": "events-db reports at 07:41:44 that enrichment-svc-reconciler has held a row lock on events for 102 seconds (transaction 82971 open since ~07:40:02) with an uncommitted undo entry. Starting at 07:43:13 UPDATE statements on events hit 'Lock wait timeout exceeded' (#3382, #3470, #3594). enrichment-svc's event updates then cancel on statement_timeout (#3488, #3550, #3732), ingest-api gives up after 15s waiting on enrichment-svc (#3497, #3567, #3740), and the 504s at ingest-gateway follow (#3799, #3912). Ingest-api pool exhaustion (#4071) is a downstream symptom. The lock-holder transaction is the origin; the stuck lock causes hangs rather than fast failures, which fits dependency_timeout. The index migration (#2062, #2231) completed in 9s with LOCK=NONE before the lock appeared, so it is not the cause. Alternative: the reconciler transaction left open by a bug could be classed as resource_exhaustion or bad_deploy, but the log does not show a release.",
+              "recommendation_note": ""
+            },
+            {
+              "rootCause": "external_outage",
+              "confidence": 0.2,
+              "evidenceLines": [
+                3826,
+                3949,
+                4052
+              ],
+              "reasoning": "Separate fault starting at 07:46:14: auth-svc gets 401 invalid_api_key from the identity provider idp.example, which breaks account-svc token issuance and edge-proxy /login 502s (#3820, #3971, #3995). This is a login-path problem that appears after the event latency spike began, so it is not the cause of the POST /v1/events latency. A credential problem (config_error) is also plausible for this line.",
+              "recommendation_note": ""
+            },
+            {
+              "rootCause": "data_integrity",
+              "confidence": 0.1,
+              "evidenceLines": [
+                3384,
+                3413,
+                3547
+              ],
+              "reasoning": "billing-reconciler reports invoice_archive rows failing checksum constraints in archive partitions 2019-Q1 to 2019-Q3 from 07:43:13 on. These are real corruption issues but are not on the request path for POST /v1/events, so they are unlikely to explain the latency alert.",
+              "recommendation_note": ""
+            }
+          ],
+          "recommendedAction": "Identify and terminate or commit the long-running enrichment-svc-reconciler transaction (trx 82971) holding row locks on events, and fix the reconciler so it does not hold transactions open. Then confirm events-db lock waits clear and the enrichment timeouts stop. Separately, investigate the idp.example 401 invalid_api_key credential failure for auth-svc (likely a rotated or expired API key) and the billing invoice_archive checksum violations in 2019 partitions."
+        },
+        "output": "Triage recorded. The investigation is over: end your turn now, with no more tool calls."
+      }
+    ],
+    "iterations": 9,
+    "toolCalls": 15,
+    "usage": {
+      "inputTokens": 20,
+      "outputTokens": 4151,
+      "cacheReadTokens": 102681,
+      "cacheWriteTokens": 22474
+    },
+    "durationMs": 20017,
+    "stopReason": "endTurn"
+  }
+}

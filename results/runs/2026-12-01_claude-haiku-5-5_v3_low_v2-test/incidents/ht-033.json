@@ -1,0 +1,210 @@
+{
+  "score": {
+    "incidentId": "ht-033",
+    "difficulty": "easy",
+    "scenario": "dependency_timeout/external-hang",
+    "truth": "dependency_timeout",
+    "acceptable": [
+      "external_outage"
+    ],
+    "outcome": "submitted",
+    "predicted": "dependency_timeout",
+    "confidence": 0.85,
+    "top1": true,
+    "top1Lenient": true,
+    "top3": true,
+    "rank": 1,
+    "evidence": {
+      "cited": 6,
+      "correct": 6,
+      "precision": 1,
+      "recall": 1,
+      "f1": 1
+    },
+    "herringsCited": 0,
+    "costUsd": 0.003498795,
+    "durationMs": 15905,
+    "iterations": 9,
+    "toolCalls": 9,
+    "tokens": {
+      "input": 20,
+      "output": 3446,
+      "cacheRead": 52317,
+      "cacheWrite": 10005
+    }
+  },
+  "result": {
+    "incidentId": "ht-033",
+    "model": "claude-haiku-5-5",
+    "prompt": "v3",
+    "runId": "ht-033",
+    "outcome": "submitted",
+    "verdict": {
+      "hypotheses": [
+        {
+          "rootCause": "dependency_timeout",
+          "confidence": 0.85,
+          "evidenceLines": [
+            727,
+            757,
+            845,
+            846,
+            929,
+            930
+          ],
+          "reasoning": "The fault originates at the card processor (api.cardproc.example). Its first anomaly is payment-svc WARN #727 at 18:04:54 (call took 3576ms against a 2000ms soft threshold), followed by #757 at 18:05:30 (11636ms). Calls then hang until the 30s timeout: #845 payment-svc 'upstream timeout after 30000ms' and #929 'no response within 30s'. order-service then sees ReadTimeout on payment-svc (#846, #930) and exhausts its payment-svc connection pool (#995, 5000ms checkout timeout). Only then does order-service return 503 to api-gateway (#906, #1019, #1128, #1189), which is the paged symptom. Calls hanging rather than failing fast points to dependency_timeout. Metrics-agent queue-full errors (#334..#1218) are a red herring: they are unrelated and do not affect checkout. Postgres, redis, and order-consumer show no errors."
+        },
+        {
+          "rootCause": "external_outage",
+          "confidence": 0.25,
+          "evidenceLines": [
+            727,
+            845
+          ],
+          "reasoning": "If the card processor is actually down rather than slow, the same lines would fit an external outage. The logs show hanging calls that time out rather than fast 5xx or connection-refused errors, which argues against this, so it is ranked lower."
+        }
+      ],
+      "recommendedAction": "Engage the card processor provider and check its status and latency for api.cardproc.example. Meanwhile, shorten the payment-svc card processor timeout, add a circuit breaker so payment-svc fails fast, and consider raising or isolating order-service's payment-svc connection pool. Separately, look into the metrics-agent remote-write queue saturation as a non-customer-impacting issue."
+    },
+    "trace": [
+      {
+        "tool": "search_logs",
+        "input": {
+          "level": "WARN",
+          "since": "17:55:00",
+          "until": "17:58:00",
+          "limit": 60
+        },
+        "output": "Invalid input for search_logs: since (17:55:00) is after until (17:58:00)",
+        "isError": true
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "level": "ERROR",
+          "limit": 60
+        },
+        "output": "18 match(es):\n#334 2026-11-14T17:59:27Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 363 samples\n#518 2026-11-14T18:02:06Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1060 samples\n#589 2026-11-14T18:03:05Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1030 samples\n#725 2026-11-14T18:04:51Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 682 samples\n#833 2026-11-14T18:07:02Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 212 samples\n#845 2026-11-14T18:07:14Z ERROR payment-svc [t-4996] card processor call FAILED: upstream timeout after 30000ms POST https://api.cardproc.example/v1/charges\n#846 2026-11-14T18:07:14Z ERROR order-service [t-4996] PaymentClient.charge timed out after 30000ms calling payment-svc POST /charge (o-1656)\n#906 2026-11-14T18:08:18Z ERROR api-gateway [t-5016] POST /checkout 503 21113ms: upstream order-service returned 503 Service Unavailable\n#926 2026-11-14T18:08:41Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1756 samples\n#929 2026-11-14T18:08:43Z ERROR payment-svc [t-5026] call to the card processor aborted: no response within 30s\n#930 2026-11-14T18:08:43Z ERROR order-service [t-5026] upstream request to payment-svc failed: ReadTimeout (read timeout=30s) [o-1671]\n#995 2026-11-14T18:10:10Z ERROR order-service pool checkout timeout: no connection to payment-svc available after 5000ms\n#1002 2026-11-14T18:10:17Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 870 samples\n#1019 2026-11-14T18:10:39Z ERROR api-gateway [t-5046] POST /checkout 503 29077ms: upstream order-service returned 503 Service Unavailable\n#1098 2026-11-14T18:12:18Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 693 samples\n#1128 2026-11-14T18:12:47Z ERROR api-gateway [t-5076] POST /checkout 503 15074ms: upstream order-service returned 503 Service Unavailable\n#1189 2026-11-14T18:13:50Z ERROR api-gateway [t-5102] POST /checkout 503 6358ms: upstream order-service returned 503 Service Unavailable\n#1218 2026-11-14T18:14:37Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 1086 samples"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "payment-svc",
+          "since": "17:55:00",
+          "until": "18:07:20",
+          "limit": 60
+        },
+        "output": "Invalid input for search_logs: since (17:55:00) is after until (18:07:20)",
+        "isError": true
+      },
+      {
+        "tool": "get_context",
+        "input": {
+          "line": 845,
+          "before": 12,
+          "after": 3
+        },
+        "output": "#833 2026-11-14T18:07:02Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 212 samples\n#834 2026-11-14T18:07:03Z DEBUG payment-svc GC pause 18ms (young), heap 31%\n#835 2026-11-14T18:07:04Z INFO order-consumer processed batch of 38 messages from orders.events (lag 226ms)\n#836 2026-11-14T18:07:08Z INFO redis stats: hits=14889 misses=303 evicted=0 connected_clients=32\n#837 2026-11-14T18:07:09Z INFO metrics-agent flushed 5735 series to remote-write in 121ms\n#838 2026-11-14T18:07:09Z INFO postgres checkpoint complete: wrote 1062 buffers (1.5%)\n#839 2026-11-14T18:07:10Z INFO order-service [t-4992] order o-1652 accepted, calling payment-svc POST /charge\n#840 2026-11-14T18:07:10Z INFO order-consumer processed batch of 49 messages from orders.events (lag 299ms)\n#841 2026-11-14T18:07:10Z INFO api-gateway [t-4992] POST /checkout 200 193ms\n#842 2026-11-14T18:07:12Z DEBUG order-service GC pause 20ms (young), heap 36%\n#843 2026-11-14T18:07:13Z INFO order-service [t-4995] order o-1655 accepted, calling payment-svc POST /charge\n#844 2026-11-14T18:07:13Z INFO api-gateway [t-4995] POST /checkout 200 178ms\n#845 2026-11-14T18:07:14Z ERROR payment-svc [t-4996] card processor call FAILED: upstream timeout after 30000ms POST https://api.cardproc.example/v1/charges\n#846 2026-11-14T18:07:14Z ERROR order-service [t-4996] PaymentClient.charge timed out after 30000ms calling payment-svc POST /charge (o-1656)\n#847 2026-11-14T18:07:16Z INFO analytics-forwarder forwarded 2855 events to analytics-ingest\n#848 2026-11-14T18:07:16Z INFO order-consumer processed batch of 100 messages from orders.events (lag 328ms)"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "payment-svc",
+          "since": "17:55:00",
+          "until": "18:07:14",
+          "limit": 80
+        },
+        "output": "Invalid input for search_logs: since (17:55:00) is after until (18:07:14)",
+        "isError": true
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "cardproc",
+          "limit": 40
+        },
+        "output": "3 match(es):\n#727 2026-11-14T18:04:54Z WARN payment-svc [t-4964] card processor call slow: 3576ms (soft threshold 2000ms) POST https://api.cardproc.example/v1/charges\n#757 2026-11-14T18:05:30Z WARN payment-svc [t-4972] card processor call slow: 11636ms (soft threshold 2000ms) POST https://api.cardproc.example/v1/charges\n#845 2026-11-14T18:07:14Z ERROR payment-svc [t-4996] card processor call FAILED: upstream timeout after 30000ms POST https://api.cardproc.example/v1/charges"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "card processor",
+          "since": "17:55:00",
+          "until": "18:05:00",
+          "limit": 40
+        },
+        "output": "Invalid input for search_logs: since (17:55:00) is after until (18:05:00)",
+        "isError": true
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "card processor",
+          "since": "2026-11-14T17:55:00Z",
+          "until": "2026-11-14T18:05:00Z",
+          "limit": 40
+        },
+        "output": "1 match(es):\n#727 2026-11-14T18:04:54Z WARN payment-svc [t-4964] card processor call slow: 3576ms (soft threshold 2000ms) POST https://api.cardproc.example/v1/charges"
+      },
+      {
+        "tool": "get_context",
+        "input": {
+          "line": 727,
+          "before": 15,
+          "after": 5
+        },
+        "output": "#712 2026-11-14T18:04:44Z INFO order-consumer processed batch of 71 messages from orders.events (lag 297ms)\n#713 2026-11-14T18:04:44Z DEBUG api-gateway upstream health: order-service ok, payment-svc ok\n#714 2026-11-14T18:04:47Z INFO order-service [t-4957] order o-1625 accepted, calling payment-svc POST /charge\n#715 2026-11-14T18:04:48Z INFO payment-svc [t-4957] POST /charge o-1625 ok 64ms\n#716 2026-11-14T18:04:48Z INFO api-gateway [t-4957] POST /checkout 200 206ms\n#717 2026-11-14T18:04:48Z INFO redis stats: hits=13553 misses=764 evicted=0 connected_clients=58\n#718 2026-11-14T18:04:48Z INFO postgres automatic vacuum of table \"orders\": index scans: 1, pages removed 2\n#719 2026-11-14T18:04:50Z INFO order-consumer processed batch of 75 messages from orders.events (lag 108ms)\n#720 2026-11-14T18:04:50Z INFO order-service [t-4960] order o-1628 accepted, calling payment-svc POST /charge\n#721 2026-11-14T18:04:50Z INFO payment-svc [t-4960] POST /charge o-1628 ok 74ms\n#722 2026-11-14T18:04:50Z INFO api-gateway [t-4960] POST /checkout 200 178ms\n#723 2026-11-14T18:04:51Z INFO metrics-agent flushed 6917 series to remote-write in 133ms\n#724 2026-11-14T18:04:51Z DEBUG payment-svc GC pause 9ms (young), heap 29%\n#725 2026-11-14T18:04:51Z ERROR metrics-agent remote-write exporter at capacity (queue 10000/10000), dropped 682 samples\n#726 2026-11-14T18:04:53Z INFO analytics-forwarder forwarded 976 events to analytics-ingest\n#727 2026-11-14T18:04:54Z WARN payment-svc [t-4964] card processor call slow: 3576ms (soft threshold 2000ms) POST https://api.cardproc.example/v1/charges\n#728 2026-11-14T18:04:55Z INFO order-service [t-4965] order o-1629 accepted, calling payment-svc POST /charge\n#729 2026-11-14T18:04:55Z INFO order-consumer processed batch of 23 messages from orders.events (lag 249ms)\n#730 2026-11-14T18:04:55Z INFO api-gateway [t-4965] POST /checkout 200 114ms\n#731 2026-11-14T18:04:55Z DEBUG order-service GC pause 9ms (young), heap 36%\n#732 2026-11-14T18:04:57Z INFO redis stats: hits=14310 misses=234 evicted=0 connected_clients=43"
+      },
+      {
+        "tool": "submit_triage",
+        "input": {
+          "hypotheses": "[{\"rootCause\":\"dependency_timeout\",\"confidence\":0.85,\"evidenceLines\":[727,757,845,846,929,930],\"reasoning\":\"The fault originates at the card processor (api.cardproc.example). Its first anomaly is payment-svc WARN #727 at 18:04:54 (call took 3576ms against a 2000ms soft threshold), followed by #757 at 18:05:30 (11636ms). Calls then hang until the 30s timeout: #845 payment-svc 'upstream timeout after 30000ms' and #929 'no response within 30s'. order-service then sees ReadTimeout on payment-svc (#846, #930) and exhausts its payment-svc connection pool (#995, 5000ms checkout timeout). Only then does order-service return 503 to api-gateway (#906, #1019, #1128, #1189), which is the paged symptom. Calls hanging rather than failing fast points to dependency_timeout. Metrics-agent queue-full errors (#334..#1218) and their dropped samples are a red herring: they are unrelated, and they start before the incident and do not affect checkout. Postgres, redis, and order-consumer show no errors.\",\"recommendedAction\":\"Engage the card processor provider / check its status and latency to api.cardproc.example. Meanwhile, shorten the payment-svc card processor timeout (30s is too long), add a circuit breaker so payment-svc fails fast, and consider raising or isolating order-service's payment-svc connection pool. Consider failing checkout fast with a clear error rather than holding requests for 20-30s. Separately, look at the metrics-agent remote-write queue saturation as a non-customer-impacting issue.\"},{\"rootCause\":\"external_outage\",\"confidence\":0.25,\"evidenceLines\":[727,845],\"reasoning\":\"If the card processor is actually down rather than slow, the same lines would fit an external outage. The logs show hanging calls with timeouts rather than fast 5xx or connection-refused errors, which argues against this, so it is ranked lower.\",\"}]"
+        },
+        "output": "Invalid input for submit_triage: hypotheses: Invalid input: expected array, received string; recommendedAction: Invalid input: expected string, received undefined",
+        "isError": true
+      },
+      {
+        "tool": "submit_triage",
+        "input": {
+          "hypotheses": [
+            {
+              "rootCause": "dependency_timeout",
+              "confidence": 0.85,
+              "evidenceLines": [
+                727,
+                757,
+                845,
+                846,
+                929,
+                930
+              ],
+              "reasoning": "The fault originates at the card processor (api.cardproc.example). Its first anomaly is payment-svc WARN #727 at 18:04:54 (call took 3576ms against a 2000ms soft threshold), followed by #757 at 18:05:30 (11636ms). Calls then hang until the 30s timeout: #845 payment-svc 'upstream timeout after 30000ms' and #929 'no response within 30s'. order-service then sees ReadTimeout on payment-svc (#846, #930) and exhausts its payment-svc connection pool (#995, 5000ms checkout timeout). Only then does order-service return 503 to api-gateway (#906, #1019, #1128, #1189), which is the paged symptom. Calls hanging rather than failing fast points to dependency_timeout. Metrics-agent queue-full errors (#334..#1218) are a red herring: they are unrelated and do not affect checkout. Postgres, redis, and order-consumer show no errors.",
+              "recommendedAction": "Engage the card processor provider and check its status and latency for api.cardproc.example. Meanwhile, shorten the payment-svc card processor timeout (30s is too long), add a circuit breaker so payment-svc fails fast, and consider raising or isolating order-service's payment-svc connection pool. Fail checkout fast with a clear error rather than holding requests for 20-30s. Separately, look into the metrics-agent remote-write queue saturation as a non-customer-impacting issue."
+            },
+            {
+              "rootCause": "external_outage",
+              "confidence": 0.25,
+              "evidenceLines": [
+                727,
+                845
+              ],
+              "reasoning": "If the card processor is actually down rather than slow, the same lines would fit an external outage. The logs show hanging calls that time out rather than fast 5xx or connection-refused errors, which argues against this, so it is ranked lower."
+            }
+          ],
+          "recommendedAction": "Engage the card processor provider and check its status and latency for api.cardproc.example. Meanwhile, shorten the payment-svc card processor timeout, add a circuit breaker so payment-svc fails fast, and consider raising or isolating order-service's payment-svc connection pool. Separately, look into the metrics-agent remote-write queue saturation as a non-customer-impacting issue."
+        },
+        "output": "Triage recorded. The investigation is over: end your turn now, with no more tool calls."
+      }
+    ],
+    "iterations": 9,
+    "toolCalls": 9,
+    "usage": {
+      "inputTokens": 20,
+      "outputTokens": 3446,
+      "cacheReadTokens": 52317,
+      "cacheWriteTokens": 10005
+    },
+    "durationMs": 15905,
+    "stopReason": "endTurn"
+  }
+}

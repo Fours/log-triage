@@ -1,0 +1,153 @@
+{
+  "score": {
+    "incidentId": "ht-017",
+    "difficulty": "easy",
+    "scenario": "data_integrity/sequence-collision",
+    "truth": "data_integrity",
+    "acceptable": [],
+    "outcome": "submitted",
+    "predicted": "data_integrity",
+    "confidence": 0.9,
+    "top1": true,
+    "top1Lenient": true,
+    "top3": true,
+    "rank": 1,
+    "evidence": {
+      "cited": 6,
+      "correct": 4,
+      "precision": 0.6666666666666666,
+      "recall": 1,
+      "f1": 0.8
+    },
+    "herringsCited": 2,
+    "costUsd": 0.00260465,
+    "durationMs": 10281,
+    "iterations": 5,
+    "toolCalls": 4,
+    "tokens": {
+      "input": 12,
+      "output": 2236,
+      "cacheRead": 28245,
+      "cacheWrite": 9624
+    }
+  },
+  "result": {
+    "incidentId": "ht-017",
+    "model": "claude-haiku-5-5",
+    "prompt": "v3",
+    "runId": "ht-017",
+    "outcome": "submitted",
+    "verdict": {
+      "hypotheses": [
+        {
+          "rootCause": "data_integrity",
+          "confidence": 0.9,
+          "evidenceLines": [
+            875,
+            1058,
+            1149,
+            1233,
+            1357,
+            1528
+          ],
+          "reasoning": "At 09:08:39 catalog-db restored the products table from a snapshot (979231 rows) but left the sequence products_id_seq at 965985, below the max existing id. Subsequent inserts take ids that already exist, so creates fail with unique_violation on products_pkey (#1058, #1149, #1233). search-api converts these to 409 create failures (#1357, #1528), and web-bff surfaces them as 500s on GET /search with 'create failed' (#1202, #1387, #1561, #1867). The timing matches the alert onset, about 2 minutes after the restore. The legacy-inventory healthcheck timeouts in status-poller are unrelated noise and do not explain the create failures."
+        },
+        {
+          "rootCause": "config_error",
+          "confidence": 0.15,
+          "evidenceLines": [
+            553,
+            1044
+          ],
+          "reasoning": "status-poller's healthcheck against the deprecated legacy-inventory endpoint times out consistently. This is a real misconfiguration but does not affect product saves, so it is a low-probability alternative for the customer-facing failure."
+        }
+      ],
+      "recommendedAction": "Reset the products_id_seq sequence in catalog-db to above max(id) (e.g. setval to 979231 or higher), verify inserts succeed, and re-run failed product creates. Add a post-restore step that resyncs sequences. Separately, retire or fix the legacy-inventory healthcheck in status-poller."
+    },
+    "trace": [
+      {
+        "tool": "search_logs",
+        "input": {
+          "level": "WARN",
+          "limit": 100
+        },
+        "output": "17 match(es):\n#553 2026-11-01T09:04:28Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#799 2026-11-01T09:07:39Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#875 2026-11-01T09:08:39Z WARN catalog-db restore: table products reloaded from snapshot (979231 rows); sequence products_id_seq left at 965985\n#1044 2026-11-01T09:11:03Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#1058 2026-11-01T09:11:15Z ERROR catalog-db duplicate key value violates unique constraint \"products_pkey\" DETAIL: Key (id)=(976166) already exists.\n#1149 2026-11-01T09:12:51Z ERROR catalog-db ERROR: 23505 unique_violation on products (id 976171 is already present)\n#1202 2026-11-01T09:13:53Z ERROR web-bff [t-8398] GET /search 500 7562ms: upstream search-api returned 500 (create failed)\n#1233 2026-11-01T09:14:24Z ERROR catalog-db duplicate key value violates unique constraint \"products_pkey\" DETAIL: Key (id)=(976176) already exists.\n#1245 2026-11-01T09:14:36Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#1357 2026-11-01T09:16:31Z ERROR search-api [t-8461] create product failed: unique violation on products.id, returning 409\n#1387 2026-11-01T09:16:59Z ERROR web-bff [t-8474] GET /search 500 22865ms: upstream search-api returned 500 (create failed)\n#1438 2026-11-01T09:17:54Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#1528 2026-11-01T09:19:31Z ERROR search-api [t-8522] create product failed: unique violation on products.id, returning 409\n#1561 2026-11-01T09:20:08Z ERROR web-bff [t-8532] GET /search 500 5015ms: upstream search-api returned 500 (create failed)\n#1655 2026-11-01T09:21:49Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#1765 2026-11-01T09:23:49Z ERROR status-poller healthcheck GET http://legacy-inventory:8080/v1/status timed out after 2000ms (endpoint deprecated since 2025-06)\n#1867 2026-11-01T09:25:26Z ERROR web-bff [t-8641] GET /search 500 21341ms: upstream search-api returned 500 (create failed)"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "service": "catalog-db",
+          "limit": 50
+        },
+        "output": "114 match(es), showing first 50:\n#10 2026-11-01T08:57:10Z INFO catalog-db checkpoint complete: wrote 1217 buffers (1.5%)\n#29 2026-11-01T08:57:21Z INFO catalog-db checkpoint complete: wrote 1342 buffers (7.9%)\n#46 2026-11-01T08:57:35Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 10\n#69 2026-11-01T08:57:51Z INFO catalog-db checkpoint complete: wrote 523 buffers (6.2%)\n#81 2026-11-01T08:58:03Z INFO catalog-db checkpoint complete: wrote 669 buffers (5.5%)\n#102 2026-11-01T08:58:18Z INFO catalog-db checkpoint complete: wrote 449 buffers (5.0%)\n#118 2026-11-01T08:58:35Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 5\n#133 2026-11-01T08:58:48Z INFO catalog-db checkpoint complete: wrote 1225 buffers (5.0%)\n#152 2026-11-01T08:59:01Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 29\n#167 2026-11-01T08:59:14Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 16\n#182 2026-11-01T08:59:28Z INFO catalog-db checkpoint complete: wrote 677 buffers (4.5%)\n#202 2026-11-01T08:59:46Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 33\n#220 2026-11-01T09:00:04Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 25\n#238 2026-11-01T09:00:15Z INFO catalog-db checkpoint complete: wrote 989 buffers (2.4%)\n#256 2026-11-01T09:00:32Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 5\n#279 2026-11-01T09:00:49Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 5\n#297 2026-11-01T09:01:05Z INFO catalog-db checkpoint complete: wrote 1021 buffers (7.4%)\n#311 2026-11-01T09:01:17Z INFO catalog-db checkpoint complete: wrote 816 buffers (5.2%)\n#323 2026-11-01T09:01:29Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 30\n#343 2026-11-01T09:01:44Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 36\n#368 2026-11-01T09:02:02Z INFO catalog-db checkpoint complete: wrote 1344 buffers (3.1%)\n#390 2026-11-01T09:02:19Z INFO catalog-db checkpoint complete: wrote 620 buffers (6.0%)\n#413 2026-11-01T09:02:39Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 8\n#437 2026-11-01T09:02:59Z INFO catalog-db checkpoint complete: wrote 1103 buffers (5.7%)\n#466 2026-11-01T09:03:18Z INFO catalog-db checkpoint complete: wrote 797 buffers (5.3%)\n#479 2026-11-01T09:03:30Z INFO catalog-db checkpoint complete: wrote 287 buffers (7.7%)\n#499 2026-11-01T09:03:46Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 23\n#514 2026-11-01T09:03:59Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 24\n#538 2026-11-01T09:04:17Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 19\n#561 2026-11-01T09:04:32Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 11\n#578 2026-11-01T09:04:43Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 20\n#599 2026-11-01T09:04:58Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 21\n#620 2026-11-01T09:05:16Z INFO catalog-db checkpoint complete: wrote 1161 buffers (4.9%)\n#635 2026-11-01T09:05:28Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 0\n#654 2026-11-01T09:05:41Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 18\n#674 2026-11-01T09:06:00Z INFO catalog-db checkpoint complete: wrote 1086 buffers (2.7%)\n#692 2026-11-01T09:06:15Z INFO catalog-db checkpoint complete: wrote 921 buffers (5.2%)\n#710 2026-11-01T09:06:28Z INFO catalog-db checkpoint complete: wrote 1208 buffers (2.7%)\n#730 2026-11-01T09:06:44Z INFO catalog-db checkpoint complete: wrote 369 buffers (3.2%)\n#748 2026-11-01T09:06:58Z INFO catalog-db checkpoint complete: wrote 1199 buffers (3.6%)\n#772 2026-11-01T09:07:17Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 32\n#797 2026-11-01T09:07:36Z INFO catalog-db checkpoint complete: wrote 630 buffers (1.3%)\n#809 2026-11-01T09:07:48Z INFO catalog-db checkpoint complete: wrote 1264 buffers (7.1%)\n#830 2026-11-01T09:08:05Z INFO catalog-db checkpoint complete: wrote 239 buffers (5.7%)\n#852 2026-11-01T09:08:22Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 15\n#875 2026-11-01T09:08:39Z WARN catalog-db restore: table products reloaded from snapshot (979231 rows); sequence products_id_seq left at 965985\n#877 2026-11-01T09:08:41Z INFO catalog-db checkpoint complete: wrote 909 buffers (6.2%)\n#899 2026-11-01T09:08:59Z INFO catalog-db checkpoint complete: wrote 653 buffers (8.0%)\n#913 2026-11-01T09:09:11Z INFO catalog-db checkpoint complete: wrote 1172 buffers (7.6%)\n#935 2026-11-01T09:09:29Z INFO catalog-db automatic vacuum of table \"products\": index scans: 1, pages removed 13"
+      },
+      {
+        "tool": "get_context",
+        "input": {
+          "line": 875,
+          "before": 5,
+          "after": 5
+        },
+        "output": "#870 2026-11-01T09:08:37Z INFO redis-cache stats: hits=15666 misses=843 evicted=0 connected_clients=56\n#871 2026-11-01T09:08:37Z INFO status-poller poll cycle complete: 36 targets checked in 881ms\n#872 2026-11-01T09:08:38Z INFO search-api [t-8268] product p-7305 accepted, calling catalog-svc GET /products/batch\n#873 2026-11-01T09:08:38Z INFO catalog-svc [t-8268] GET /products/batch p-7305 ok 53ms\n#874 2026-11-01T09:08:38Z INFO web-bff [t-8268] GET /search 200 88ms\n#875 2026-11-01T09:08:39Z WARN catalog-db restore: table products reloaded from snapshot (979231 rows); sequence products_id_seq left at 965985\n#876 2026-11-01T09:08:40Z INFO index-worker processed batch of 30 messages from catalog.updates (lag 103ms)\n#877 2026-11-01T09:08:41Z INFO catalog-db checkpoint complete: wrote 909 buffers (6.2%)\n#878 2026-11-01T09:08:42Z INFO search-api [t-8271] product p-7308 accepted, calling catalog-svc GET /products/batch\n#879 2026-11-01T09:08:42Z INFO web-bff [t-8271] GET /search 200 89ms\n#880 2026-11-01T09:08:43Z DEBUG catalog-svc GC pause 25ms (young), heap 38%"
+      },
+      {
+        "tool": "search_logs",
+        "input": {
+          "query": "sequence",
+          "limit": 20
+        },
+        "output": "1 match(es):\n#875 2026-11-01T09:08:39Z WARN catalog-db restore: table products reloaded from snapshot (979231 rows); sequence products_id_seq left at 965985"
+      },
+      {
+        "tool": "submit_triage",
+        "input": {
+          "hypotheses": "[{\"rootCause\":\"data_integrity\",\"confidence\":0.9,\"evidenceLines\":[875,1058,1149,1233,1357,1528],\"reasoning\":\"At 09:08:39 catalog-db restored the products table from a snapshot (979231 rows) but left the sequence products_id_seq at 965985, below the max existing id. Every subsequent insert takes an id that already exists, so creates fail with unique_violation on products_pkey (#1058, #1149, #1233). search-api converts these to 409 create failures (#1357, #1528), and web-bff surfaces them as 500s on GET /search with 'create failed' (#1202, #1387, #1561, #1867). The timing matches the onset of the alert, and the errors start about 2 minutes after the restore. The legacy-inventory healthcheck timeouts in status-poller (#553 and later) are a deprecated-endpoint noise source and do not explain the create failures.\",\"}, {\"rootCause\":\"config_error\",\"confidence\":0.15,\"evidenceLines\":[553,1044],\"reasoning\":\"status-poller's healthcheck against the deprecated legacy-inventory endpoint times out consistently. This is a real but unrelated misconfiguration that does not affect product saves, so it is a low-probability alternative for the customer-facing failure.\"}]",
+          "recommendedAction": "Reset the products_id_seq sequence in catalog-db to above max(id) (e.g. setval to 979231 or greater), then verify inserts succeed and re-run failed product creates. Add a post-restore step that resyncs sequences. Separately, retire or fix the legacy-inventory healthcheck in status-poller."
+        },
+        "output": "Invalid input for submit_triage: hypotheses: Invalid input: expected array, received string",
+        "isError": true
+      },
+      {
+        "tool": "submit_triage",
+        "input": {
+          "hypotheses": [
+            {
+              "rootCause": "data_integrity",
+              "confidence": 0.9,
+              "evidenceLines": [
+                875,
+                1058,
+                1149,
+                1233,
+                1357,
+                1528
+              ],
+              "reasoning": "At 09:08:39 catalog-db restored the products table from a snapshot (979231 rows) but left the sequence products_id_seq at 965985, below the max existing id. Subsequent inserts take ids that already exist, so creates fail with unique_violation on products_pkey (#1058, #1149, #1233). search-api converts these to 409 create failures (#1357, #1528), and web-bff surfaces them as 500s on GET /search with 'create failed' (#1202, #1387, #1561, #1867). The timing matches the alert onset, about 2 minutes after the restore. The legacy-inventory healthcheck timeouts in status-poller are unrelated noise and do not explain the create failures."
+            },
+            {
+              "rootCause": "config_error",
+              "confidence": 0.15,
+              "evidenceLines": [
+                553,
+                1044
+              ],
+              "reasoning": "status-poller's healthcheck against the deprecated legacy-inventory endpoint times out consistently. This is a real misconfiguration but does not affect product saves, so it is a low-probability alternative for the customer-facing failure."
+            }
+          ],
+          "recommendedAction": "Reset the products_id_seq sequence in catalog-db to above max(id) (e.g. setval to 979231 or higher), verify inserts succeed, and re-run failed product creates. Add a post-restore step that resyncs sequences. Separately, retire or fix the legacy-inventory healthcheck in status-poller."
+        },
+        "output": "Triage recorded. The investigation is over: end your turn now, with no more tool calls."
+      }
+    ],
+    "iterations": 5,
+    "toolCalls": 4,
+    "usage": {
+      "inputTokens": 12,
+      "outputTokens": 2236,
+      "cacheReadTokens": 28245,
+      "cacheWriteTokens": 9624
+    },
+    "durationMs": 10281,
+    "stopReason": "endTurn"
+  }
+}
