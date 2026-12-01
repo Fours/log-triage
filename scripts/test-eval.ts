@@ -3,11 +3,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
-import type { ApiErrorKind, TriageResult } from "../src/agent.js";
+import { badRequest, callTool, faultyModel, say, scriptedModel } from "@kylewillett/steadfast/testkit";
+import { triage, type ApiErrorKind, type TriageResult } from "../src/agent.js";
+import { loadReplayCases, misses, replayCase, replayCases } from "../src/eval/replay.js";
 import { baselineTriage } from "../src/eval/baseline.js";
 import { costUsd } from "../src/eval/pricing.js";
 import { renderLeaderboard, renderRunReport, type RunConfig } from "../src/eval/report.js";
-import { datasetTagFor, loadDataset, runEval, writeLeaderboard, type TriageFn } from "../src/eval/runner.js";
+import { datasetTagFor, loadDataset, nextRunId, runEval, writeLeaderboard, type TriageFn } from "../src/eval/runner.js";
 import { DATASETS, generateDatasetFor, incidentFileContents } from "../src/generator/index.js";
 import { buildManifest } from "../src/generator/manifest.js";
 import { calibration, percentile, scoreIncident, summarize, type IncidentScore } from "../src/eval/score.js";
@@ -412,6 +414,92 @@ try {
     assert.throws(() => loadDataset(dir), /doesn't match its manifest hash.*--v2 --test/);
     rmSync(first);
     assert.throws(() => loadDataset(dir), /missing.*npm run generate -- --v2 --test/);
+  });
+
+  console.log("\nRunner, replay and rehearsal on Steadfast (scripted model, temp results dir)");
+
+  /**
+   * The agent on Steadfast with a scripted model that investigates as a real one
+   * might: an overview, a search, then the baseline's verdict, then a closing
+   * turn. Call ids are unique within a run, as a real model's are. `fail` makes
+   * the listed calls (1-based, across incidents) fail at their first model call.
+   */
+  function steadfastAgent(fail: number[] = []) {
+    let calls = 0;
+    const fn: TriageFn = (view, o) => {
+      const call = ++calls;
+      const scripted = scriptedModel([
+        callTool("list_services", {}, { id: "toolu_1" }),
+        callTool("search_logs", { level: "ERROR", limit: 5 }, { id: "toolu_2" }),
+        callTool("submit_triage", baselineTriage(view).verdict, { id: "toolu_3" }),
+        say("Done."),
+      ]);
+      // A bad request isn't retried, so the run ends failed.
+      const stepModel = fail.includes(call) ? faultyModel(scripted, { step: 1, fail: [badRequest()] }) : scripted;
+      return triage(view, { ...o, stepModel });
+    };
+    return { fn, calls: () => calls };
+  }
+  const three = ["gen-001", "gen-002", "gen-003"];
+  const { incidents: dev } = loadDataset(datasetDir, { ids: three });
+
+  await checkAsync("a live eval journals each incident in runs.db and records its run; resuming retries a failed one as a new run", async () => {
+    const first = await runEval({ ...base, ids: three, runId: "steadfast", concurrency: 1, triageFn: steadfastAgent([2]).fn });
+    assert.equal(first.complete, false);
+    assert.deepEqual(first.pending, ["gen-002"]);
+    assert.ok(existsSync(join(first.runDir, "runs.db")));
+    const config = readJson(join(first.runDir, "config.json"));
+    assert.equal(config.runtime, "steadfast");
+    assert.equal(config.tools, 3);
+    assert.equal(readJson(join(first.runDir, "incidents", "gen-002.json")).result.runId, "gen-002");
+
+    const second = await runEval({ ...base, ids: three, runId: "steadfast", concurrency: 1, resume: true, triageFn: steadfastAgent().fn });
+    assert.equal(second.complete, true);
+    // gen-002's first run ended failed, which is final under its id: the retry is a new run.
+    assert.equal(readJson(join(second.runDir, "incidents", "gen-002.json")).result.runId, "gen-002-r2");
+    for (const id of three) assert.ok(existsSync(join(second.runDir, "recordings", `${id}.json`)), id);
+  });
+
+  await checkAsync("run ids: an incident's own id, then -r2, -r3… after API errors", async () => {
+    const failed = (runId?: string) => ({ outcome: "api_error", runId }) as TriageResult;
+    assert.equal(nextRunId("ht-001", undefined), "ht-001");
+    assert.equal(nextRunId("ht-001", { outcome: "submitted", runId: "ht-001" } as TriageResult), "ht-001");
+    assert.equal(nextRunId("ht-001", failed("ht-001")), "ht-001-r2");
+    assert.equal(nextRunId("ht-001", failed("ht-001-r2")), "ht-001-r3");
+    assert.equal(nextRunId("ht-001", failed(undefined)), "ht-001-r2");
+  });
+
+  const runDir = join(tmp, "runs", "steadfast");
+
+  await checkAsync("replay: every recording replays to a match with no model calls, and scores as the live run did", async () => {
+    const results = await replayCases(loadReplayCases(runDir, dev));
+    assert.deepEqual(misses(results), []);
+    for (const c of results.cases) {
+      const live = readJson(join(runDir, "incidents", `${c.name}.json`)).score as IncidentScore;
+      assert.equal(c.outcome.kind, "matched", c.name);
+      assert.equal(c.scores?.top1, live.top1, c.name);
+      assert.equal(c.scores?.evidencePrecision, live.evidence.precision, c.name);
+      assert.equal(c.scores?.herringsCited, live.herringsCited, c.name);
+    }
+  });
+
+  await checkAsync("replay: an incident whose logs changed leaves its recording where a tool first returns something else", async () => {
+    const [inc] = dev;
+    const recording = readJson(join(runDir, "recordings", `${inc.id}.json`));
+    const changed = { ...inc, logs: inc.logs.map((l) => (l.level === "ERROR" ? { ...l, msg: `${l.msg} (reworded)` } : l)) };
+    const results = await replayCases([replayCase(changed, recording, { model: "claude-opus-5-5", prompt: "v3" })]);
+    const [c] = results.cases;
+    assert.equal(c.outcome.kind, "diverged");
+    if (c.outcome.kind !== "diverged") return;
+    assert.equal(c.outcome.reason.kind, "toolResult");
+    assert.match(c.outcome.reason.message, /search_logs returned a different result/);
+    assert.deepEqual(misses(results), [inc.id]);
+  });
+
+  await checkAsync("rehearsal: every recording holds under faults from 30 seeds", async () => {
+    const results = await replayCases(loadReplayCases(runDir, dev), { seeds: { from: 1, count: 30 } });
+    assert.deepEqual(misses(results), []);
+    for (const c of results.cases) assert.equal(c.rehearsal?.seeds, 30, c.name);
   });
 } finally {
   if (existsSync(tmp)) rmSync(tmp, { recursive: true, force: true });

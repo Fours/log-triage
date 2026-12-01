@@ -2,7 +2,7 @@
 
 An LLM agent that investigates production logs and returns a **ranked root-cause triage** — each hypothesis backed by the specific log lines it cites, with a calibrated confidence and a recommended next action. It is built to be **measured**: the point of the project is the eval harness, not the demo.
 
-> Status: **Phase 7 complete**. Showcase page: [log-triage.kylewillett.com](https://log-triage.kylewillett.com) (source in [`site/`](site/)), with recorded investigations you can replay step by step. Model comparison on a held-out test set of 48 incidents: **Haiku 5.5 gets every root cause right at $0.003 per incident**, the same accuracy and evidence quality as Opus 5.5 for 1/15 of the cost. Prompt work (Phase 4) raised evidence precision from 63% to ~90%. The keyword baseline gets 54%. Phase 7 built a much harder incident set: **every model still scored 92–100% top-1**, and three identical runs of one model spread 8 points, so no model wins on diagnosis. See the [results](results/README.md), the [iteration log](results/ITERATIONS.md), the [model comparison](#model-comparison-phase-5) and [harder incidents](#harder-incidents-phase-7).
+> Status: **Phase 7 complete**, and Phase 8 is under way: the agent now runs on [Steadfast](#on-steadfast-phase-8), with every live run recorded for free replay and rehearsal. Showcase page: [log-triage.kylewillett.com](https://log-triage.kylewillett.com) (source in [`site/`](site/)), with recorded investigations you can replay step by step. Model comparison on a held-out test set of 48 incidents: **Haiku 5.5 gets every root cause right at $0.003 per incident**, the same accuracy and evidence quality as Opus 5.5 for 1/15 of the cost. Prompt work (Phase 4) raised evidence precision from 63% to ~90%. The keyword baseline gets 54%. Phase 7 built a much harder incident set: **every model still scored 92–100% top-1**, and three identical runs of one model spread 8 points, so no model wins on diagnosis. See the [results](results/README.md), the [iteration log](results/ITERATIONS.md), the [model comparison](#model-comparison-phase-5) and [harder incidents](#harder-incidents-phase-7).
 
 ## Why this exists
 
@@ -32,13 +32,17 @@ The agent never sees the ground-truth `label` on an incident: the CLI strips it 
 
 ## The agent loop
 
-A manual loop rather than the SDK's tool runner, because an eval needs to control and record exactly how each investigation ends. Every run finishes with an `outcome`: `submitted`, `budget_exhausted`, `no_verdict`, `refused` or `api_error`. It never throws, so one bad incident can't stop a run over 48 of them.
+Since Phase 8 the agent runs on [Steadfast](https://github.com/Fours/steadfast) (`@kylewillett/steadfast`), a runtime for durable agents. Each investigation is a Steadfast run, and its journal holds every model response and tool result. A run that's cut off resumes from its journal, with no model call made twice. Phases 0–7 ran on a loop of log-triage's own over the SDK; [Phase 8](#on-steadfast-phase-8) says what moving changed.
 
-- **Budgets.** There are limits on turns (20), investigation tool calls (40), total tokens (600k) and wall-clock time (5 min). When one gets close, the agent is told this is its last turn and to submit its best triage with lowered confidence. A budget hit still produces a verdict the eval can score. Forced `tool_choice` isn't available on current models, so the loop asks instead of forcing.
-- **Failures.** The SDK retries 429 / 5xx / connection errors with backoff (up to 4 times). What still fails is classified (`rate_limited`, `overloaded`, `auth`, `bad_request`, …) so an eval run can tell "rerun later" from "bug". Refusals are recorded, not hidden: there's deliberately **no model fallback**, which would quietly mix two models' answers into one model's score.
-- **Parallel tool calls.** Every `tool_use` in a turn is answered, in order, in one message. A second `submit_triage` in the same turn is ignored. A call cut off by `max_tokens` isn't run on partial input; the agent is asked to re-issue it.
-- **Bad input.** Tool arguments and the verdict are validated with zod. A verdict that cites lines that don't exist, or a top hypothesis with no evidence, comes back as a fixable error. Identical repeat calls reuse the earlier result.
-- **Append-only history and caching.** Earlier turns are never edited, so thinking blocks are replayed exactly and the prompt cache prefix stays stable. Each request caches everything sent so far.
+Every investigation ends with an `outcome`: `submitted`, `budget_exhausted`, `no_verdict`, `refused` or `api_error`. It never throws, so one bad incident can't stop a run over 48 of them.
+
+- **Tools.** The tools are Steadfast tools over the incident's logs ([`src/agent.ts`](src/agent.ts)). Each is pure, so each is safe to run again after a crash. `submit_triage` takes the verdict as its input, and its result tells the agent the investigation is over. The agent then ends its turn, which ends the run.
+- **Budgets.** Steadfast enforces limits on turns (21, the closing turn included), total tokens (600k) and wall-clock time (5 min, across restarts). A run that reaches one ends there, as `budget_exhausted` unless a triage was already submitted.
+- **Failures.** Steadfast retries 429, 5xx and connection errors with backoff, and journals each attempt. What still fails is classified (`rate_limited`, `overloaded`, `auth`, `bad_request`, …) from the SDK error the adapter keeps, so an eval run can tell "rerun later" from "bug". Refusals are recorded, not hidden. There's deliberately **no model fallback**, which would quietly mix two models' answers into one model's score.
+- **Parallel tool calls.** Every `tool_use` in a turn is answered, in order, in one message. If two `submit_triage` calls are accepted in one turn, the first counts.
+- **Bad input.** Tool arguments and the verdict are checked with zod before a tool runs. A bad argument, a time filter that doesn't read, a verdict citing lines that don't exist, or a top hypothesis with no evidence all go back to the agent as an error it can fix.
+- **Append-only history and caching.** Earlier turns are never edited, so thinking blocks go back exactly as they came, and the prompt-cache prefix stays stable. Each request caches everything sent so far.
+- **Only the adapter calls the SDK.** `npm run test:agent` checks that nothing in `src/` calls the Anthropic SDK except through Steadfast's adapter.
 
 ## The eval
 
@@ -66,12 +70,14 @@ npm run eval -- --model claude-haiku-5-5 --limit 8
 npm run eval -- --run-id <id> --resume ...        # continue an interrupted run (the exact command is printed)
 npm run compare -- <runA> <runB>                  # paired difference between two runs, with 95% intervals (free)
 npm run rescore                                   # rebuild summaries and reports from saved scores (free)
+npm run eval -- --replay <runId>                  # replay a run's recordings against the code as it is now (free)
+npm run eval -- --replay <runId> --rehearse       # ...and rehearse each one under faults from 200 seeds (free)
 ```
 
-**Interrupted runs.** Each incident is saved the moment it finishes, so nothing paid for is lost.
+**Interrupted runs.** Each incident is a durable Steadfast run, journaled in the run directory's `runs.db` (not committed), and its result is saved the moment it finishes. Nothing paid for is lost, even partway through an investigation.
 - **Errors that would hit every incident stop the run.** Out of credits (402 `billing_error`), a rejected key, an unknown model or a malformed request stop it after the incidents already in flight, with a message saying what to fix.
 - **Transient errors are retried later.** A rate limit that outlasts the SDK's retries is recorded, and the run carries on.
-- **An unfinished run is flagged.** It is marked incomplete, its report says so up top, and it stays off the leaderboard. Resuming retries only the unfinished incidents.
+- **An unfinished run is flagged.** It is marked incomplete, its report says so up top, and it stays off the leaderboard. Resuming retries only the unfinished incidents. One cut off partway through picks up from its journal. One that ended in an API error starts again as a new run (`<id>-r2`).
 
 **The baseline.** A no-LLM grep picks the root cause whose failure phrases match the most WARN/ERROR lines. Its patterns were written knowing the generator's wording, so it's a deliberately strong floor. It reaches **50% top-1 and 85% top-3**, with 43% evidence precision, and it never finds a bad deploy (deploy lines are INFO). The agent has to beat that clearly to justify its cost.
 
@@ -174,6 +180,54 @@ What this says:
 
 Phase 7 cost $10.94: $1.75 of pilots on the v2 dev set and $9.19 for the eight test-set runs.
 
+## On Steadfast (Phase 8)
+
+Phase 8 moved the agent onto Steadfast, without changing its prompts, tools or scorer. It's [Steadfast's milestone 4, T8](https://github.com/Fours/steadfast/blob/main/docs/milestone-4.md#t8-log-triage-on-steadfast). In return, log-triage gains three things:
+
+- **Durable runs.** An investigation cut off by a crash, a deploy or a closed laptop resumes where it was.
+- **Recordings.** Every live eval writes each incident's run to `results/runs/<run>/recordings/<id>.json`: the journal, verbatim, and the agent it ran with.
+- **Replay and rehearsal, for free.** A change to a tool, the scorer or the budgets is checked against all 48 recordings with no model calls, and each recording is rehearsed under faults.
+
+### Replay
+
+```bash
+npm run eval -- --replay <runId>
+```
+
+replays each recording against the agent as the code is now. Each model call is answered from the recording while the request matches it. The first request that doesn't match is reported with its step and why: a tool that now returns something else, input the new schema rejects, a budget the run would break. A changed prompt or tool description counts too, since the model was never asked that. Replay never guesses what a model would have said: a case that leaves its recording needs a live run to say what happens next. A case that replays to its end is scored by the same scorer as a live run.
+
+### Rehearsal
+
+```bash
+npm run eval -- --replay <runId> --rehearse
+```
+
+does that too, then runs each recording again under faults drawn from 200 seeds. The faults are on the model (rate limits, overloads, timeouts, cut-off responses), on the tools (crashes and hangs), and on the process (kills, a slow or failing journal, drifting clocks). Each seed's run is checked against what must hold for an agent run:
+
+- it ends as recorded
+- no model call is made twice for one step
+- no idempotency key changes across retries
+- budgets hold
+- the run finishes
+
+A failure is shrunk to the fewest faults that still break it, with one line that replays it exactly. `--seeds N` sets how many seeds, and `--ids` picks incidents. Rehearsing all 48 takes under a minute.
+
+### What moving changed
+
+The loop's own behaviour changed in four ways:
+
+- **One more turn.** `submit_triage` can't end a run. Its result asks the agent to end its turn, which costs one short, cached turn per incident.
+- **No nudges.** A reply in plain text ends the run as `no_verdict`.
+- **No last turn.** A budget ends the run without a final turn to submit in.
+- **No tool-call budget.** There's no longer a separate limit on tool calls.
+
+No budget bound in 384 investigations on v2, and none of the reference runs needed a nudge. Smaller changes: a repeated identical call runs again rather than being flagged, and bad input is reported in Steadfast's words. Runs on Steadfast record `tools: 3` and `runtime: "steadfast"` in their config.
+
+Two gaps in Steadfast would have changed what the agent sees and what a run costs, so they were fixed in Steadfast 0.3.0 before anything was recorded:
+
+- **Text output.** Tool output used to go to the model as one JSON-escaped string. It now goes as plain text.
+- **Prompt caching.** Caching and cache-token counts were missing, so a run couldn't be priced.
+
 ## The incident dataset
 
 The eval is only as good as its labels, so incidents are generated by **code, not an LLM**: every log line is emitted with a role (`cause`, `symptom`, `herring`, `noise`), and the label's evidence lines are exactly the `cause` lines. One seed reproduces the whole set.
@@ -191,7 +245,7 @@ The eval is only as good as its labels, so incidents are generated by **code, no
 | [`src/types.ts`](src/types.ts) | Zod schema = single source of truth. Incident, log line, root-cause categories, verdict. TS types are `z.infer`red from it. |
 | [`src/tools.ts`](src/tools.ts) | Deterministic log access (`listServices`, `searchLogs`, `getContext`, `correlateTrace`) + `loadIncident`. Pure over the log array. |
 | [`src/prompts.ts`](src/prompts.ts) | Versioned prompts (system prompt + opening message). Old versions are never edited; every run records which one it used. |
-| [`src/agent.ts`](src/agent.ts) | The investigation loop (manual agentic loop on the Anthropic SDK): budgets, failure handling, parallel tool calls. Records a full tool-call trace, token usage and how the run ended. |
+| [`src/agent.ts`](src/agent.ts) | The agent on Steadfast: its tools, budgets and model settings, and a finished run read back as a trace, token usage and how it ended. |
 | [`src/cli.ts`](src/cli.ts) | Triage one incident, print the trace + verdict + a ground-truth check. |
 | [`src/generator/`](src/generator/) | Seeded synthetic incident generator: topologies, scenarios per root cause, background noise, red herrings. |
 | [`incidents/generated/`](incidents/generated/) | The 48-incident labeled **dev set** + `manifest.json` (category, difficulty, scenario, size per incident). Committed; regenerated byte-for-byte from the seed. Prompts are tuned against it. |
@@ -200,12 +254,13 @@ The eval is only as good as its labels, so incidents are generated by **code, no
 | [`scripts/test-tools.ts`](scripts/test-tools.ts) | Unit tests for the deterministic layer — **no API key required**. |
 | [`scripts/test-generator.ts`](scripts/test-generator.ts) | Dataset checks: balance, determinism, label consistency, no answer leakage. |
 | [`src/eval/`](src/eval/) | Scorer, aggregation, bootstrap intervals and paired comparisons, pricing, report rendering, and the no-LLM keyword baseline. |
-| [`scripts/eval.ts`](scripts/eval.ts) | Runs a model over the dataset and writes a run directory under [`results/runs/`](results/runs/). |
+| [`scripts/eval.ts`](scripts/eval.ts) | Runs a model over the dataset and writes a run directory under [`results/runs/`](results/runs/), with a recording of each incident's run. `--replay` and `--rehearse` check a change against those recordings, for free. |
+| [`src/eval/replay.ts`](src/eval/replay.ts) | A run's recordings as Steadfast eval cases, scored by log-triage's own scorer. |
 | [`scripts/test-eval.ts`](scripts/test-eval.ts) | Scorer, calibration, interval, report and runner checks. |
 | [`scripts/compare.ts`](scripts/compare.ts), [`scripts/rescore.ts`](scripts/rescore.ts) | Paired run comparison; rebuild summaries and reports from saved scores. Both free. |
 | [`scripts/export-site-data.ts`](scripts/export-site-data.ts) | `npm run export:site`: writes the showcase page's numbers and replays from the committed runs, so no figure on the page is typed by hand. |
 | [`site/`](site/) | The showcase page (Vite + React). `cd site && npm run dev`; deploy notes in [`site/DEPLOY.md`](site/DEPLOY.md). |
-| [`scripts/test-agent.ts`](scripts/test-agent.ts) | The agent loop driven by a scripted fake model — every failure path, **no API key**. |
+| [`scripts/test-agent.ts`](scripts/test-agent.ts) | The agent driven by a scripted fake client through Steadfast's adapter — every failure path, resuming from a journal, **no API key**. |
 
 ## Running it
 
@@ -261,3 +316,4 @@ Default model is `claude-opus-5-5`, with prompt `v3`. `TRIAGE_PROMPT=v1` picks a
 - [x] **Phase 5** — model matrix (Haiku / Sonnet / Opus × effort): accuracy vs. cost, with bootstrap intervals and paired comparisons.
 - [x] **Phase 6** — showcase page (metrics, model comparison, recorded investigation replays, the iteration story), with an S3 + CloudFront deploy.
 - [x] **Phase 7** — harder incident set (generator v2: quiet causes, paraphrased evidence, long haystacks, loud and timed decoys, lookalike events, concurrent incidents) and the model comparison re-run on it, with repeated runs for run-to-run variance. The models still weren't separated on diagnosis. See [harder incidents](#harder-incidents-phase-7) and [docs/milestone-7.md](docs/milestone-7.md).
+- [ ] **Phase 8** — on [Steadfast](https://github.com/Fours/steadfast): durable runs, recordings of the v2 test set on Haiku 5.5, and replay and rehearsal of every change for free. See [On Steadfast](#on-steadfast-phase-8).

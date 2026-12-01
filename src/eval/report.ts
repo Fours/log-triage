@@ -9,6 +9,8 @@ export interface RunConfig {
   prompt?: string | null;
   /** Agent tool-set version (src/agent.ts TOOLS_VERSION); absent on runs from before Phase 7 (= 1). */
   tools?: number;
+  /** What ran the loop: "steadfast" from tools v3 on, absent before. */
+  runtime?: string;
   effort: string | null;
   dataset: { dir: string; generatorVersion: number | null; seed: string | null; incidents: number };
   budget: Record<string, number> | null;

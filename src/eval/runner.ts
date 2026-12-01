@@ -1,7 +1,9 @@
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
-import { DEFAULT_BUDGET, FATAL_API_ERRORS, TOOLS_VERSION, triage, type ApiErrorKind, type Effort, type TriageOptions, type TriageResult } from "../agent.js";
+import { sqlitePersistence } from "@kylewillett/troupe/persistence/sqlite";
+import { record } from "@kylewillett/steadfast/evals";
+import { DEFAULT_BUDGET, FATAL_API_ERRORS, RUNTIME, TOOLS_VERSION, triage, type ApiErrorKind, type Effort, type TriageOptions, type TriageResult } from "../agent.js";
 import { sha256 } from "../generator/manifest.js";
 import { getPrompt } from "../prompts.js";
 import { loadIncident } from "../tools.js";
@@ -16,11 +18,16 @@ import { scoreIncident, summarize, type IncidentScore, type Summary } from "./sc
  *
  *   config.json          model, effort, budget, dataset version, git commit, status
  *   incidents/<id>.json  the full TriageResult (verdict + trace) and its score
+ *   recordings/<id>.json the incident's Steadfast run as a recording, which
+ *                        `npm run eval -- --replay` replays with no model calls
  *   summary.json         aggregate metrics (over finished incidents)
  *   report.md            human-readable report
+ *   runs.db              every incident's journal (gitignored)
  *
- * Each incident is written as soon as it finishes, so an interrupted run picks
- * up where it stopped with `resume` (incidents that hit an API error are retried).
+ * Each incident is a durable Steadfast run in runs.db, and is written out as
+ * soon as it finishes. An interrupted eval picks up where it stopped with
+ * `resume`: an incident cut off mid-investigation resumes from its journal, with
+ * no model call made twice, and one that hit an API error starts again as a new run.
  * A run stops early on errors every incident would hit (billing, auth, a bad
  * request, an unknown model), and a run with unfinished incidents is marked
  * incomplete and left off the leaderboard.
@@ -157,7 +164,7 @@ export async function runEval(opts: EvalOptions): Promise<EvalOutcome> {
         runId,
         model,
         prompt,
-        ...(opts.baseline ? {} : { tools: TOOLS_VERSION }),
+        ...(opts.baseline ? {} : { tools: TOOLS_VERSION, runtime: RUNTIME }),
         effort,
         dataset: {
           dir: datasetDir,
@@ -190,6 +197,11 @@ export async function runEval(opts: EvalOptions): Promise<EvalOutcome> {
     return !!rec && rec.result.outcome !== "api_error"; // retry API failures on resume
   };
 
+  const recordingsDir = resolve(runDir, "recordings");
+  // Opened only for a model's runs: the baseline makes none.
+  const persistence = opts.baseline ? null : sqlitePersistence({ path: resolve(runDir, "runs.db") });
+  if (persistence) mkdirSync(recordingsDir, { recursive: true });
+
   const todo = incidents.filter((i) => !finished(i.id));
   log(
     `\n=== Eval ${runId}: ${model}${prompt ? ` · prompt ${prompt}` : ""}${effort ? ` · effort ${effort}` : ""} · ${datasetDir} · ${incidents.length} incidents` +
@@ -201,7 +213,21 @@ export async function runEval(opts: EvalOptions): Promise<EvalOutcome> {
 
   async function runOne(incident: Incident): Promise<void> {
     const view = toIncidentView(incident);
-    const result = opts.baseline ? baselineTriage(view) : await triageFn(view, { model, prompt: prompt ?? undefined, effort: effort ?? undefined });
+    const result =
+      opts.baseline || !persistence
+        ? baselineTriage(view)
+        : await triageFn(view, {
+            model,
+            prompt: prompt ?? undefined,
+            effort: effort ?? undefined,
+            persistence,
+            // A run that failed is final under its id, so a retry is a new run.
+            runId: nextRunId(incident.id, readRecord(incident.id)?.result),
+            onFinished: async (agent, runId) => {
+              const recording = await record([agent], runId);
+              writeFileSync(resolve(recordingsDir, `${incident.id}.json`), JSON.stringify(recording) + "\n");
+            },
+          });
     const score = scoreIncident(incident, result);
     writeFileSync(recordPath(incident.id), JSON.stringify({ score, result } satisfies IncidentRecord, null, 2) + "\n");
     count += 1;
@@ -234,6 +260,8 @@ export async function runEval(opts: EvalOptions): Promise<EvalOutcome> {
       }
     }),
   );
+
+  persistence?.close();
 
   // ---- Score and report (over finished incidents) ----
   const pending = incidents.filter((i) => !finished(i.id)).map((i) => i.id);
@@ -270,6 +298,16 @@ export async function runEval(opts: EvalOptions): Promise<EvalOutcome> {
   log(`Report: ${relative(opts.root, resolve(runDir, "report.md"))}`);
 
   return { runId, runDir, complete, pending, stoppedBy, summary };
+}
+
+/**
+ * The run id an incident's next attempt runs as: its own id the first time, and
+ * `<id>-r2`, `<id>-r3`… after runs that ended in an API error.
+ */
+export function nextRunId(incidentId: string, prior: TriageResult | undefined): string {
+  if (!prior || prior.outcome !== "api_error") return incidentId;
+  const last = prior.runId?.match(/-r(\d+)$/);
+  return `${incidentId}-r${last ? Number(last[1]) + 1 : 2}`;
 }
 
 function describeFatal(kind: ApiErrorKind | string): string {

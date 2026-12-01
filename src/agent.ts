@@ -1,16 +1,21 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { createActorSystem } from "@kylewillett/troupe";
+import { inMemoryPersistence, type Persistence, type StandardSchemaV1 } from "@kylewillett/troupe/persistence";
+import {
+  agent,
+  readRun,
+  startRun,
+  tool,
+  type Agent,
+  type Model,
+  type Outcome as RunOutcome,
+  type RunReport,
+  type RunTimeline,
+} from "@kylewillett/steadfast";
+import { anthropicModel, type AnthropicClient } from "@kylewillett/steadfast/anthropic";
 import { z } from "zod";
-import {
-  ROOT_CAUSE_CATEGORIES,
-  TriageVerdict,
-  type IncidentView,
-} from "./types.js";
-import {
-  correlateTrace,
-  getContext,
-  listServices,
-  searchLogs,
-} from "./tools.js";
+import { ROOT_CAUSE_CATEGORIES, TriageVerdict, type IncidentView } from "./types.js";
+import { correlateTrace, getContext, listServices, resolveTime, searchLogs } from "./tools.js";
 import { getPrompt } from "./prompts.js";
 
 export const DEFAULT_MODEL = process.env.TRIAGE_MODEL ?? "claude-opus-5-5";
@@ -24,41 +29,45 @@ export const DEFAULT_EFFORT: Effort | undefined = envEffort && EFFORTS.includes(
 /**
  * Hard limits on one investigation. They keep a confused or looping agent from
  * burning an eval run, and they make cost per incident bounded and comparable
- * across models. When any limit gets close the agent gets one last turn, told
- * to submit its best triage, so a budget hit still yields a scoreable verdict.
+ * across models. Steadfast enforces them: a run that reaches one ends there,
+ * as `budget_exhausted` unless a triage was already submitted.
  */
 export interface Budget {
-  /** Model calls (turns) per investigation. */
+  /** Model calls (turns) per investigation, the closing turn after submit_triage included. */
   maxIterations: number;
-  /** Investigation tool calls (submit_triage doesn't count). */
-  maxToolCalls: number;
   /** Input (incl. cached) + output tokens across all turns. */
   maxTotalTokens: number;
-  /** Wall-clock limit for the investigation. */
+  /** Wall-clock limit for the investigation, from its start, across restarts. */
   deadlineMs: number;
 }
 
+/**
+ * Phase 2's limits, less the tool-call budget, which Steadfast has no equivalent
+ * of, and with one more turn, since submit_triage can't end a run and the agent
+ * takes a short closing turn after it. No budget bound in 384 investigations on v2.
+ */
 export const DEFAULT_BUDGET: Budget = {
-  maxIterations: 20,
-  maxToolCalls: 40,
+  maxIterations: 21,
   maxTotalTokens: 600_000,
   deadlineMs: 5 * 60_000,
 };
 
-/** Fraction of the token / time budget at which the agent is told to wrap up. */
-const WRAP_UP_AT = 0.85;
-/** Times we'll prompt an agent that replies with text instead of a tool call. */
-const MAX_NUDGES = 2;
 /** Tool output cap, so one broad search can't flood the context. */
 const MAX_TOOL_OUTPUT_CHARS = 12_000;
-/** SDK-level retries (with backoff, honoring retry-after) on 408/409/429/5xx/connection errors. */
-export const API_MAX_RETRIES = 4;
+/** Output tokens per response, as the loop asked for before Steadfast. */
+const MAX_OUTPUT_TOKENS = 16_000;
 
 /**
  * Version of the tool set the agent sees, recorded with every run like the
  * prompt version. 1: Phase 0–5 tools. 2: search_logs gains since/until (Phase 7, T5).
+ * 3: the loop runs on Steadfast (Phase 8). submit_triage's result asks the agent
+ * to end its turn, bad input comes back in Steadfast's words, and a repeated call
+ * is answered again rather than flagged as a repeat.
  */
-export const TOOLS_VERSION = 2;
+export const TOOLS_VERSION = 3;
+
+/** What runs the loop, recorded with every run from tools v3 on. */
+export const RUNTIME = "steadfast";
 
 /** One investigation step the agent took — the record the eval scores and the UI can replay. */
 export interface TraceStep {
@@ -66,7 +75,7 @@ export interface TraceStep {
   input: unknown;
   output: string;
   isError?: boolean;
-  /** True when this exact call was already made and the earlier result was reused. */
+  /** True when this exact call was already made and the earlier result was reused (tools v1 and v2 only). */
   repeated?: boolean;
 }
 
@@ -76,10 +85,10 @@ export interface TraceStep {
  */
 export type Outcome =
   | "submitted" // a schema-valid verdict was recorded
-  | "budget_exhausted" // hit a limit and didn't submit on its final turn
-  | "no_verdict" // stopped replying with tool calls despite nudges
-  | "refused" // stop_reason "refusal"
-  | "api_error"; // the API failed after SDK retries, or rejected the request
+  | "budget_exhausted" // hit a limit without submitting
+  | "no_verdict" // ended its turn in text, or hit the output limit, without submitting
+  | "refused" // the model refused
+  | "api_error"; // the API failed after retries, or rejected the request
 
 export type ApiErrorKind =
   | "billing" // 402: out of credits or another billing problem
@@ -104,124 +113,39 @@ export interface TriageResult {
   model: string;
   /** Prompt version used (absent for the baseline and pre-Phase-4 records). */
   prompt?: string;
+  /** The Steadfast run the investigation was (tools v3 on). */
+  runId?: string;
   outcome: Outcome;
   verdict: TriageVerdict | null;
   trace: TraceStep[];
   iterations: number;
   /** Investigation tool calls made (excludes submit_triage). */
   toolCalls: number;
+  /** Input tokens are uncached input only: cache reads and writes are apart, as they're priced. */
   usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
   durationMs: number;
   stopReason: string | null;
-  /** Set when a budget limit triggered the final "submit now" turn. */
+  /** Set when a budget limit ended the run. */
   budgetHit?: keyof Budget;
   apiErrorKind?: ApiErrorKind;
   error?: string;
 }
 
-/** The slice of the SDK client the loop uses — lets tests drive it with a scripted fake. */
-export type MessagesClient = Pick<Anthropic, "messages">;
+// ---- Tools. Argument checks run in `parse`, so bad input goes straight back to
+// the model as an error and the tool never runs. (An idempotent tool that throws
+// is retried with backoff, which a bad argument doesn't deserve.) ----
 
-export interface TriageOptions {
-  model?: string;
-  /** Prompt version id from src/prompts.ts (default: TRIAGE_PROMPT or DEFAULT_PROMPT). */
-  prompt?: string;
-  effort?: Effort;
-  client?: MessagesClient;
-  budget?: Partial<Budget>;
-  /** Clock override for tests. */
-  now?: () => number;
-}
+const SUBMIT = "submit_triage";
 
-// ---- Tool definitions. Arguments are validated with zod at execution time
-// (see runTool); bounds here are hints to the model, not strict-mode guarantees. ----
+/** What submit_triage answers once a triage is accepted. The loop can't end the run, so it asks the model to. */
+export const SUBMITTED = "Triage recorded. The investigation is over: end your turn now, with no more tool calls.";
 
-const tools = [
-  {
-    name: "list_services",
-    description:
-      "Overview of the incident window: each service's line count, error count, and time range. Call this first.",
-    input_schema: { type: "object", properties: {}, required: [], additionalProperties: false },
-  },
-  {
-    name: "search_logs",
-    description:
-      "Search log lines. Combine filters: query (case-insensitive substring of the message), service, level (returns that level and above: DEBUG<INFO<WARN<ERROR<FATAL), traceId, and a time range (since/until, inclusive: an ISO timestamp or HH:MM:SS). Returns the earliest matches first, capped by limit (default 25); narrow the time range to see later lines.",
-    input_schema: {
-      type: "object",
-      properties: {
-        query: { type: "string" },
-        service: { type: "string" },
-        level: { type: "string", enum: ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"] },
-        traceId: { type: "string" },
-        since: { type: "string", description: "Only lines at or after this time (ISO timestamp or HH:MM:SS)." },
-        until: { type: "string", description: "Only lines at or before this time (ISO timestamp or HH:MM:SS)." },
-        limit: { type: "integer", minimum: 1, maximum: 200 },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "get_context",
-    description: "Return the log lines immediately before and after a given line number (the #N id).",
-    input_schema: {
-      type: "object",
-      properties: {
-        line: { type: "integer", minimum: 1 },
-        before: { type: "integer", minimum: 0, maximum: 50 },
-        after: { type: "integer", minimum: 0, maximum: 50 },
-      },
-      required: ["line"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "correlate_trace",
-    description: "Return every log line sharing a trace id, across all services, in order — follows one request's path.",
-    input_schema: {
-      type: "object",
-      properties: { traceId: { type: "string" } },
-      required: ["traceId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "submit_triage",
-    description:
-      "Submit your final triage. Call this once, when you can back your top hypothesis with cited evidence. Ends the investigation.",
-    input_schema: {
-      type: "object",
-      properties: {
-        hypotheses: {
-          type: "array",
-          minItems: 1,
-          items: {
-            type: "object",
-            properties: {
-              rootCause: { type: "string", enum: [...ROOT_CAUSE_CATEGORIES] },
-              confidence: { type: "number", minimum: 0, maximum: 1 },
-              evidenceLines: { type: "array", items: { type: "integer", minimum: 1 } },
-              reasoning: { type: "string" },
-            },
-            required: ["rootCause", "confidence", "evidenceLines", "reasoning"],
-            additionalProperties: false,
-          },
-        },
-        recommendedAction: { type: "string" },
-      },
-      required: ["hypotheses", "recommendedAction"],
-      additionalProperties: false,
-    },
-  },
-] satisfies Anthropic.Tool[];
-
-// ---- Argument validation (the model can send malformed or partial input) ----
+const LEVELS = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"] as const;
 
 const SearchArgsSchema = z.object({
   query: z.string().optional(),
   service: z.string().optional(),
-  level: z.enum(["DEBUG", "INFO", "WARN", "ERROR", "FATAL"]).optional(),
+  level: z.enum(LEVELS).optional(),
   traceId: z.string().optional(),
   since: z.string().optional(),
   until: z.string().optional(),
@@ -233,262 +157,29 @@ const ContextArgsSchema = z.object({
   after: z.number().int().min(0).max(50).optional(),
 });
 const TraceArgsSchema = z.object({ traceId: z.string() });
-
-const SUBMIT = "submit_triage";
-
-/**
- * Run the triage agent against one incident view. Pure w.r.t. the incident:
- * the loop never sees the ground-truth label (the caller passes an IncidentView).
- *
- * Never throws for API or model failures — every way an investigation can end
- * is reported in `outcome`, so an eval run over many incidents keeps going.
- */
-export async function triage(incident: IncidentView, opts: TriageOptions = {}): Promise<TriageResult> {
-  const model = opts.model ?? DEFAULT_MODEL;
-  const prompt = getPrompt(opts.prompt);
-  const effort = opts.effort ?? DEFAULT_EFFORT;
-  const client = opts.client ?? new Anthropic({ maxRetries: API_MAX_RETRIES });
-  const budget: Budget = { ...DEFAULT_BUDGET, ...opts.budget };
-  const now = opts.now ?? Date.now;
-  const started = now();
-  const logs = incident.logs;
-
-  const result: TriageResult = {
-    incidentId: incident.id,
-    model,
-    prompt: prompt.id,
-    outcome: "no_verdict",
-    verdict: null,
-    trace: [],
-    iterations: 0,
-    toolCalls: 0,
-    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-    durationMs: 0,
-    stopReason: null,
-  };
-
-  // Append-only: earlier turns are never edited or dropped. That keeps the
-  // prompt-cache prefix stable and replays thinking blocks exactly as returned.
-  const messages: Anthropic.MessageParam[] = [
-    { role: "user", content: prompt.firstMessage(incident) },
-  ];
-
-  const seen = new Map<string, string>(); // repeated-call cache: call key -> output
-  let finalTurn = false; // the agent has been told to submit now
-  let nudges = 0;
-
-  const totalTokens = () =>
-    result.usage.inputTokens + result.usage.cacheReadTokens + result.usage.cacheWriteTokens + result.usage.outputTokens;
-
-  /** Which limit, if any, is close enough that the next turn must be the last. */
-  const limitReached = (): keyof Budget | undefined => {
-    if (result.iterations >= budget.maxIterations - 1) return "maxIterations";
-    if (result.toolCalls >= budget.maxToolCalls) return "maxToolCalls";
-    if (totalTokens() >= budget.maxTotalTokens * WRAP_UP_AT) return "maxTotalTokens";
-    if (now() - started >= budget.deadlineMs * WRAP_UP_AT) return "deadlineMs";
-    return undefined;
-  };
-
-  try {
-    while (!result.verdict) {
-      if (result.iterations >= budget.maxIterations || now() - started >= budget.deadlineMs) {
-        result.budgetHit ??= result.iterations >= budget.maxIterations ? "maxIterations" : "deadlineMs";
-        result.outcome = "budget_exhausted";
-        break;
-      }
-      result.iterations += 1;
-
-      const response = await client.messages.create({
-        model,
-        max_tokens: 16000,
-        system: prompt.system,
-        tools,
-        messages,
-        // Auto-cache the growing prefix: each turn re-sends everything before it.
-        cache_control: { type: "ephemeral" },
-        ...(effort ? { output_config: { effort } } : {}),
-      });
-
-      result.usage.inputTokens += response.usage.input_tokens;
-      result.usage.outputTokens += response.usage.output_tokens;
-      result.usage.cacheReadTokens += response.usage.cache_read_input_tokens ?? 0;
-      result.usage.cacheWriteTokens += response.usage.cache_creation_input_tokens ?? 0;
-      result.stopReason = response.stop_reason;
-
-      if (response.stop_reason === "refusal") {
-        result.outcome = "refused";
-        result.error = `model refused${response.stop_details?.category ? ` (${response.stop_details.category})` : ""}`;
-        break;
-      }
-
-      messages.push({ role: "assistant", content: response.content });
-      if (response.stop_reason === "pause_turn") continue; // resume the same turn
-
-      const toolUses = response.content.filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use");
-
-      if (toolUses.length === 0) {
-        if (finalTurn) {
-          result.outcome = "budget_exhausted";
-          break;
-        }
-        if (response.stop_reason !== "max_tokens" && ++nudges > MAX_NUDGES) {
-          result.outcome = "no_verdict";
-          break;
-        }
-        messages.push({
-          role: "user",
-          content:
-            response.stop_reason === "max_tokens"
-              ? "Your reply hit the output limit. Be brief: make one tool call, or call submit_triage."
-              : "Continue the investigation with a tool call, or call submit_triage with your verdict. Don't answer in plain text.",
-        });
-        continue;
-      }
-
-      // Parallel tool calls: answer every tool_use, in order, in ONE user message.
-      const lastBlock = response.content[response.content.length - 1];
-      const content: Array<Anthropic.ToolResultBlockParam | Anthropic.TextBlockParam> = [];
-      for (const use of toolUses) {
-        const { output, isError } = dispatch(use, {
-          truncated: response.stop_reason === "max_tokens" && use === lastBlock,
-          finalTurn,
-          budgetLeft: result.toolCalls < budget.maxToolCalls,
-          logs,
-          seen,
-          result,
-        });
-        content.push({ type: "tool_result", tool_use_id: use.id, content: output, ...(isError ? { is_error: true } : {}) });
-      }
-
-      if (result.verdict) break;
-      if (finalTurn) {
-        // The agent was told to submit and didn't (or submitted something invalid).
-        result.outcome = "budget_exhausted";
-        break;
-      }
-
-      const hit = limitReached();
-      if (hit) {
-        finalTurn = true;
-        result.budgetHit = hit;
-        content.push({
-          type: "text",
-          text: `Investigation budget reached (${hit}). This is your last turn: call submit_triage now with your best-supported hypotheses, citing the evidence you've already found, and lower your confidence to reflect what you couldn't check.`,
-        });
-      }
-      messages.push({ role: "user", content });
-    }
-  } catch (err) {
-    result.outcome = "api_error";
-    result.apiErrorKind = classifyApiError(err);
-    result.error = err instanceof Anthropic.APIError ? `API error ${err.status ?? ""} (${result.apiErrorKind}): ${err.message}` : String(err);
-  }
-
-  if (result.verdict) result.outcome = "submitted";
-  result.durationMs = now() - started;
-  if (result.outcome !== "submitted" && !result.error) {
-    result.error =
-      result.outcome === "budget_exhausted"
-        ? `budget exhausted (${result.budgetHit}) without a valid triage`
-        : "agent stopped without submitting a triage";
-  }
-  return result;
-}
+const NoArgsSchema = z.object({});
 
 /**
- * Failures the SDK has already retried (with backoff) or that retrying can't
- * fix. The kind lets an eval run tell "rate limited, rerun later" from "bug".
+ * A zod schema as a Standard Schema, with a check of its own after zod's. A
+ * failing check is one issue, whose message goes to the model as it's written.
  */
-export function classifyApiError(err: unknown): ApiErrorKind {
-  if (err instanceof Anthropic.APIConnectionTimeoutError) return "timeout";
-  if (err instanceof Anthropic.APIConnectionError) return "connection";
-  if (!(err instanceof Anthropic.APIError)) return "other";
-  // Prefer the API's error type; fall back to the status code.
-  if (err.type === "billing_error" || err.status === 402) return "billing";
-  if (err instanceof Anthropic.RateLimitError) return "rate_limited";
-  if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) return "auth";
-  if (err instanceof Anthropic.NotFoundError) return "not_found";
-  if (err instanceof Anthropic.BadRequestError || err instanceof Anthropic.UnprocessableEntityError) return "bad_request";
-  if (err.type === "overloaded_error" || err.status === 529) return "overloaded";
-  if ((err.status ?? 0) >= 500) return "server";
-  return "other";
-}
-
-interface DispatchCtx {
-  /** This call was the block cut off by max_tokens — its input may be incomplete. */
-  truncated: boolean;
-  finalTurn: boolean;
-  budgetLeft: boolean;
-  logs: IncidentView["logs"];
-  seen: Map<string, string>;
-  result: TriageResult;
-}
-
-/** Decide what to do with one tool call, run it if allowed, and record it in the trace. */
-function dispatch(use: Anthropic.ToolUseBlock, ctx: DispatchCtx): { output: string; isError: boolean } {
-  const record = (output: string, isError: boolean, repeated = false) => {
-    ctx.result.trace.push({ tool: use.name, input: use.input, output, ...(isError ? { isError } : {}), ...(repeated ? { repeated } : {}) });
-    return { output, isError };
-  };
-
-  if (ctx.truncated) {
-    return record("This call was cut off by the output limit before its input was complete, so it was not run. Re-issue it.", true);
-  }
-  if (ctx.result.verdict) {
-    return record("A triage was already submitted in this turn; this call was not run.", true);
-  }
-  if (use.name !== SUBMIT) {
-    if (ctx.finalTurn || !ctx.budgetLeft) {
-      return record("Investigation budget exhausted; only submit_triage is accepted now.", true);
-    }
-    ctx.result.toolCalls += 1;
-    const key = `${use.name}:${stableJson(use.input)}`;
-    const earlier = ctx.seen.get(key);
-    if (earlier !== undefined) {
-      return record(`(You already made this exact call; same result as before.)\n${earlier}`, false, true);
-    }
-    const { output, isError } = runTool(use, ctx.logs, ctx.result);
-    if (!isError) ctx.seen.set(key, output);
-    return record(output, isError);
-  }
-  const { output, isError } = runTool(use, ctx.logs, ctx.result);
-  return record(output, isError);
-}
-
-/** Execute one tool call. Returns the tool_result content. */
-function runTool(
-  use: Anthropic.ToolUseBlock,
-  logs: IncidentView["logs"],
-  result: TriageResult,
-): { output: string; isError: boolean } {
-  try {
-    switch (use.name) {
-      case "list_services":
-        return ok(listServices(logs));
-      case "search_logs":
-        return ok(searchLogs(logs, parseArgs(SearchArgsSchema, use.input)));
-      case "get_context": {
-        const a = parseArgs(ContextArgsSchema, use.input);
-        return ok(getContext(logs, a.line, a.before, a.after));
-      }
-      case "correlate_trace":
-        return ok(correlateTrace(logs, parseArgs(TraceArgsSchema, use.input).traceId));
-      case SUBMIT: {
-        const parsed = TriageVerdict.safeParse(use.input);
+function checked<T extends z.ZodType>(schema: T, check: (value: z.infer<T>) => string | null = () => null): StandardSchemaV1<unknown, z.infer<T>> {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "log-triage",
+      validate(input: unknown) {
+        const parsed = schema.safeParse(input);
         if (!parsed.success) {
-          return { output: `invalid triage: ${formatIssues(parsed.error)}. Fix it and call submit_triage again.`, isError: true };
+          return {
+            issues: parsed.error.issues.map((i) => ({ message: i.message, path: i.path.filter((p): p is string | number => typeof p !== "symbol") })),
+          };
         }
-        const problems = checkEvidence(parsed.data, logs.length);
-        if (problems) return { output: `invalid triage: ${problems}. Fix it and call submit_triage again.`, isError: true };
-        result.verdict = parsed.data;
-        return ok("triage recorded");
-      }
-      default:
-        return { output: `unknown tool: ${use.name}`, isError: true };
-    }
-  } catch (err) {
-    return { output: `tool error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
-  }
+        const problem = check(parsed.data);
+        return problem === null ? { value: parsed.data } : { issues: [{ message: problem }] };
+      },
+    },
+  };
 }
 
 /** Cited lines must exist, and the top hypothesis must cite something. */
@@ -503,31 +194,361 @@ function checkEvidence(verdict: TriageVerdict, lineCount: number): string | null
   return null;
 }
 
-function ok(output: string): { output: string; isError: false } {
-  if (output.length > MAX_TOOL_OUTPUT_CHARS) {
-    output = `${output.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n[output truncated at ${MAX_TOOL_OUTPUT_CHARS} chars — narrow the query or lower the limit]`;
+/** Time filters must read, and come in order. Checked before the search runs. */
+function checkTimes(args: z.infer<typeof SearchArgsSchema>, logs: IncidentView["logs"]): string | null {
+  try {
+    const since = args.since !== undefined ? resolveTime(args.since, logs) : undefined;
+    const until = args.until !== undefined ? resolveTime(args.until, logs) : undefined;
+    if (since !== undefined && until !== undefined && since > until) return `since (${args.since}) is after until (${args.until})`;
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
   }
-  return { output, isError: false };
 }
 
-function parseArgs<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
-  const parsed = schema.safeParse(input);
-  if (!parsed.success) throw new Error(`invalid arguments: ${formatIssues(parsed.error)}`);
-  return parsed.data;
+function capped(output: string): string {
+  if (output.length <= MAX_TOOL_OUTPUT_CHARS) return output;
+  return `${output.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n[output truncated at ${MAX_TOOL_OUTPUT_CHARS} chars — narrow the query or lower the limit]`;
 }
 
-function formatIssues(error: z.ZodError): string {
-  return error.issues.map((e) => `${e.path.join(".") || "(input)"}: ${e.message}`).join("; ");
+/** The agent's tools over one incident's logs. Each is pure over the logs, so each is idempotent. */
+export function triageTools(logs: IncidentView["logs"]) {
+  return [
+    tool({
+      name: "list_services",
+      description:
+        "Overview of the incident window: each service's line count, error count, and time range. Call this first.",
+      input: { type: "object", properties: {}, required: [], additionalProperties: false },
+      parse: checked(NoArgsSchema),
+      idempotent: true,
+      run: async () => capped(listServices(logs)),
+    }),
+    tool({
+      name: "search_logs",
+      description:
+        "Search log lines. Combine filters: query (case-insensitive substring of the message), service, level (returns that level and above: DEBUG<INFO<WARN<ERROR<FATAL), traceId, and a time range (since/until, inclusive: an ISO timestamp or HH:MM:SS). Returns the earliest matches first, capped by limit (default 25); narrow the time range to see later lines.",
+      input: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          service: { type: "string" },
+          level: { type: "string", enum: [...LEVELS] },
+          traceId: { type: "string" },
+          since: { type: "string", description: "Only lines at or after this time (ISO timestamp or HH:MM:SS)." },
+          until: { type: "string", description: "Only lines at or before this time (ISO timestamp or HH:MM:SS)." },
+          limit: { type: "integer", minimum: 1, maximum: 200 },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+      parse: checked(SearchArgsSchema, (args) => checkTimes(args, logs)),
+      idempotent: true,
+      run: async (args: z.infer<typeof SearchArgsSchema>) => capped(searchLogs(logs, args)),
+    }),
+    tool({
+      name: "get_context",
+      description: "Return the log lines immediately before and after a given line number (the #N id).",
+      input: {
+        type: "object",
+        properties: {
+          line: { type: "integer", minimum: 1 },
+          before: { type: "integer", minimum: 0, maximum: 50 },
+          after: { type: "integer", minimum: 0, maximum: 50 },
+        },
+        required: ["line"],
+        additionalProperties: false,
+      },
+      parse: checked(ContextArgsSchema),
+      idempotent: true,
+      run: async (a: z.infer<typeof ContextArgsSchema>) => capped(getContext(logs, a.line, a.before, a.after)),
+    }),
+    tool({
+      name: "correlate_trace",
+      description: "Return every log line sharing a trace id, across all services, in order — follows one request's path.",
+      input: {
+        type: "object",
+        properties: { traceId: { type: "string" } },
+        required: ["traceId"],
+        additionalProperties: false,
+      },
+      parse: checked(TraceArgsSchema),
+      idempotent: true,
+      run: async (a: z.infer<typeof TraceArgsSchema>) => capped(correlateTrace(logs, a.traceId)),
+    }),
+    tool({
+      name: SUBMIT,
+      description:
+        "Submit your final triage. Call this once, when you can back your top hypothesis with cited evidence. Ends the investigation.",
+      input: {
+        type: "object",
+        properties: {
+          hypotheses: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                rootCause: { type: "string", enum: [...ROOT_CAUSE_CATEGORIES] },
+                confidence: { type: "number", minimum: 0, maximum: 1 },
+                evidenceLines: { type: "array", items: { type: "integer", minimum: 1 } },
+                reasoning: { type: "string" },
+              },
+              required: ["rootCause", "confidence", "evidenceLines", "reasoning"],
+              additionalProperties: false,
+            },
+          },
+          recommendedAction: { type: "string" },
+        },
+        required: ["hypotheses", "recommendedAction"],
+        additionalProperties: false,
+      },
+      parse: checked(TriageVerdict, (v) => checkEvidence(v, logs.length)),
+      idempotent: true,
+      // The verdict is the call's input, journaled with the response, so the
+      // result only has to tell the model it's done.
+      run: async () => SUBMITTED,
+    }),
+  ];
 }
 
-/** JSON with sorted keys, so {a,b} and {b,a} count as the same call. */
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b));
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+/** What a triage agent is built on: everything but the incident and the prompt. */
+export interface TriageEnv {
+  model: Model;
+  persistence: Persistence;
+  clock?: () => number;
+  budget?: Partial<Budget>;
+}
+
+/** The triage agent for one incident, on Steadfast. Its name is `triage`. */
+export function triageAgent(incident: IncidentView, prompt: string | undefined, env: TriageEnv): Agent {
+  const budget: Budget = { ...DEFAULT_BUDGET, ...env.budget };
+  return agent({
+    name: "triage",
+    model: env.model,
+    system: getPrompt(prompt).system,
+    tools: triageTools(incident.logs),
+    budget: { maxSteps: budget.maxIterations, maxTokens: budget.maxTotalTokens, deadlineMs: budget.deadlineMs },
+    persistence: env.persistence,
+    ...(env.clock ? { clock: env.clock } : {}),
+  });
+}
+
+/**
+ * Claude, as log-triage calls it: prompt caching on, no refusal fallback, 16k
+ * output tokens, one request per turn. With no effort chosen it sends the
+ * model's own default, as leaving effort out did before: medium on Opus, high
+ * on the others.
+ */
+export function claudeModel(client: AnthropicClient, model: string, effort: Effort | undefined): Model {
+  return anthropicModel({
+    client,
+    model,
+    effort: effort ?? (model.startsWith("claude-opus") ? "medium" : "high"),
+    cache: true,
+    // No fallback: it would quietly mix two models' answers into one model's score.
+    fallbacks: false,
+    stream: false,
+    maxTokens: MAX_OUTPUT_TOKENS,
+  });
+}
+
+export interface TriageOptions {
+  model?: string;
+  /** Prompt version id from src/prompts.ts (default: TRIAGE_PROMPT or DEFAULT_PROMPT). */
+  prompt?: string;
+  effort?: Effort;
+  /** Anything with the SDK's beta.messages.create and .stream (default: a new Anthropic client). */
+  client?: AnthropicClient;
+  /** A Model in place of Claude, such as Steadfast's scripted model in tests. */
+  stepModel?: Model;
+  budget?: Partial<Budget>;
+  /** Where the run's journal is kept (default: in memory). A run already in it resumes. */
+  persistence?: Persistence;
+  /** The run's id (default: the incident's). */
+  runId?: string;
+  /** Wall clock override, for the run's deadline and duration. */
+  now?: () => number;
+  /** Told the agent the run used, once it has finished, such as to record it. */
+  onFinished?: (agent: Agent, runId: string) => Promise<void>;
+}
+
+/**
+ * Run the triage agent against one incident view, as a Steadfast run. Pure w.r.t.
+ * the incident: the loop never sees the ground-truth label (the caller passes an
+ * IncidentView). A run already in `persistence` resumes from its journal, with no
+ * model call made twice.
+ *
+ * Never throws for API or model failures — every way an investigation can end
+ * is reported in `outcome`, so an eval run over many incidents keeps going.
+ */
+export async function triage(incident: IncidentView, opts: TriageOptions = {}): Promise<TriageResult> {
+  const modelId = opts.model ?? DEFAULT_MODEL;
+  const prompt = getPrompt(opts.prompt);
+  const effort = opts.effort ?? DEFAULT_EFFORT;
+  const runId = opts.runId ?? incident.id;
+  const persistence = opts.persistence ?? inMemoryPersistence();
+  const errors: unknown[] = [];
+  // The SDK's own retries are off in the adapter: Steadfast retries, and journals each attempt.
+  const base = opts.stepModel ?? claudeModel(opts.client ?? (new Anthropic() as unknown as AnthropicClient), modelId, effort);
+  const a = triageAgent(incident, prompt.id, {
+    model: watched(base, errors),
+    persistence,
+    ...(opts.now ? { clock: opts.now } : {}),
+    ...(opts.budget ? { budget: opts.budget } : {}),
+  });
+
+  const system = createActorSystem();
+  let report: RunReport;
+  try {
+    report = await startRun(system, a, runId, { input: prompt.firstMessage(incident) }).done;
+  } finally {
+    await system.terminate();
   }
-  return JSON.stringify(value);
+  const timeline = await readRun(a, runId);
+  await opts.onFinished?.(a, runId);
+  return triageResult(timeline, report, {
+    incidentId: incident.id,
+    model: modelId,
+    prompt: prompt.id,
+    runId,
+    // A run fails on its last error: earlier ones were retried past.
+    apiError: errors.at(-1),
+  });
+}
+
+/** The model, with each failure kept, so an api_error can say what kind it was. */
+function watched(model: Model, errors: unknown[]): Model {
+  return {
+    name: model.name,
+    async call(request, options) {
+      try {
+        return await model.call(request, options);
+      } catch (err) {
+        errors.push(err);
+        throw err;
+      }
+    },
+  };
+}
+
+const BUDGET_HIT: Partial<Record<RunOutcome, keyof Budget>> = {
+  stepsExceeded: "maxIterations",
+  tokensExceeded: "maxTotalTokens",
+  deadlineExceeded: "deadlineMs",
+};
+
+export interface ResultContext {
+  incidentId: string;
+  model: string;
+  prompt: string;
+  runId: string;
+  /** The last error the model threw, when the run failed. */
+  apiError?: unknown;
+}
+
+/**
+ * A finished Steadfast run as a TriageResult: the trace, the first verdict that
+ * was accepted, the usage and how it ended. Pure over the journal, so a run read
+ * back later, or replayed, gives the same result.
+ */
+export function triageResult(timeline: RunTimeline, report: Pick<RunReport, "outcome" | "text" | "usage">, ctx: ResultContext): TriageResult {
+  const trace: TraceStep[] = [];
+  let verdict: TriageVerdict | null = null;
+  let toolCalls = 0;
+  let iterations = 0;
+  let stopReason: string | null = null;
+  for (const step of timeline.steps) {
+    if (step.response) {
+      iterations += 1;
+      stopReason = step.response.stop;
+    }
+    for (const call of step.tools) {
+      if (!call.result) continue;
+      const output = call.result.ok
+        ? typeof call.result.output === "string"
+          ? call.result.output
+          : JSON.stringify(call.result.output)
+        : call.result.error;
+      trace.push({ tool: call.name, input: call.input, output, ...(call.result.ok ? {} : { isError: true }) });
+      if (call.name === SUBMIT) {
+        // The first triage accepted is the one that counts, as before.
+        if (call.result.ok && verdict === null) verdict = TriageVerdict.parse(call.input);
+      } else {
+        toolCalls += 1;
+      }
+    }
+  }
+
+  const u = report.usage;
+  const cacheReadTokens = u.cacheReadTokens ?? 0;
+  const cacheWriteTokens = u.cacheWriteTokens ?? 0;
+  const { events } = timeline;
+  const startedAt = timeline.state.startedAt;
+  const endedAt = events.length ? events[events.length - 1].timestamp : startedAt;
+
+  const result: TriageResult = {
+    incidentId: ctx.incidentId,
+    model: ctx.model,
+    prompt: ctx.prompt,
+    runId: ctx.runId,
+    outcome: "no_verdict",
+    verdict,
+    trace,
+    iterations,
+    toolCalls,
+    // Steadfast counts cache reads and writes inside input, so they come out of it here.
+    usage: { inputTokens: u.inputTokens - cacheReadTokens - cacheWriteTokens, outputTokens: u.outputTokens, cacheReadTokens, cacheWriteTokens },
+    durationMs: Math.max(0, endedAt - startedAt),
+    stopReason,
+  };
+
+  const budgetHit = BUDGET_HIT[report.outcome];
+  if (budgetHit) result.budgetHit = budgetHit;
+  if (verdict) {
+    result.outcome = "submitted";
+    return result;
+  }
+  switch (report.outcome) {
+    case "refused":
+      result.outcome = "refused";
+      result.error = "model refused";
+      break;
+    case "failed":
+    case "cancelled":
+      result.outcome = "api_error";
+      result.apiErrorKind = ctx.apiError === undefined ? "other" : classifyApiError(ctx.apiError);
+      result.error = `API error (${result.apiErrorKind}): ${report.text}`;
+      break;
+    case "maxOutputTokens":
+      result.error = "the reply hit the output limit without submitting a triage";
+      break;
+    case "completed":
+      result.error = "agent stopped without submitting a triage";
+      break;
+    default:
+      result.outcome = "budget_exhausted";
+      result.error = `budget exhausted (${budgetHit}) without a valid triage`;
+  }
+  return result;
+}
+
+/**
+ * Failures Steadfast has already retried (with backoff) or that retrying can't
+ * fix. The adapter keeps the SDK's error as its ModelError's cause. The kind lets
+ * an eval run tell "rate limited, rerun later" from "bug".
+ */
+export function classifyApiError(err: unknown): ApiErrorKind {
+  const cause = err instanceof Error && err.cause !== undefined ? err.cause : err;
+  if (cause instanceof Anthropic.APIConnectionTimeoutError) return "timeout";
+  if (cause instanceof Anthropic.APIConnectionError) return "connection";
+  if (!(cause instanceof Anthropic.APIError)) return "other";
+  // Prefer the API's error type; fall back to the status code.
+  if (cause.type === "billing_error" || cause.status === 402) return "billing";
+  if (cause instanceof Anthropic.RateLimitError) return "rate_limited";
+  if (cause instanceof Anthropic.AuthenticationError || cause instanceof Anthropic.PermissionDeniedError) return "auth";
+  if (cause instanceof Anthropic.NotFoundError) return "not_found";
+  if (cause instanceof Anthropic.BadRequestError || cause instanceof Anthropic.UnprocessableEntityError) return "bad_request";
+  if (cause.type === "overloaded_error" || cause.status === 529) return "overloaded";
+  if ((cause.status ?? 0) >= 500) return "server";
+  return "other";
 }
